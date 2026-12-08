@@ -1,0 +1,181 @@
+//! TLS/TCP HTTP/2 entry point. Hyper's upgraded CONNECT I/O is flow-controlled DATA.
+use crate::{capsule, router::Hub, tls, tunnel};
+use anyhow::{Result, ensure};
+use boring::ssl::{AlpnError, Ssl, select_next_proto};
+use bytes::{Bytes, BytesMut};
+use http_body_util::Empty;
+use hyper::{
+    HeaderMap, Method, Request, Response, body::Incoming, ext::Protocol, server::conn::http2,
+    service::service_fn,
+};
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use std::{convert::Infallible, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::{Semaphore, mpsc},
+    time::timeout,
+};
+use tokio_boring::SslStreamBuilder;
+
+pub async fn serve(hub: Arc<Hub>) -> Result<()> {
+    let mut builder = tls::context(&hub)?;
+    builder.set_alpn_select_callback(|_, offer| {
+        select_next_proto(b"\x02h2", offer).ok_or(AlpnError::ALERT_FATAL)
+    });
+    let ctx = builder.build();
+    let listener = TcpListener::bind(hub.cfg.listen).await?;
+    let connections = Arc::new(Semaphore::new(256));
+    eprintln!("MASQUE HTTP/2 listening on {}", hub.cfg.listen);
+    loop {
+        let (socket, _) = listener.accept().await?;
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
+        let handshake = SslStreamBuilder::new(Ssl::new(&ctx)?, socket);
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let Ok(Ok(stream)) = timeout(Duration::from_secs(10), handshake.accept()).await else {
+                return;
+            };
+            if stream.ssl().selected_alpn_protocol() != Some(b"h2") {
+                return;
+            }
+            let cert = tls::peer_id(stream.ssl(), &hub);
+            let service = service_fn(move |req| {
+                std::future::ready(Ok::<_, Infallible>(request(req, hub.clone(), cert)))
+            });
+            let _ = http2::Builder::new(TokioExecutor::new())
+                .enable_connect_protocol()
+                .max_concurrent_streams(8)
+                .max_header_list_size(16384)
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+        });
+    }
+}
+#[derive(Clone, Copy)]
+enum Mode {
+    Standard,
+    Cloudflare,
+}
+fn single<'a>(headers: &'a HeaderMap, key: &str) -> Option<&'a [u8]> {
+    let mut all = headers.get_all(key).iter();
+    let val = all.next()?.as_bytes();
+    all.next().is_none().then_some(val)
+}
+fn authorize(
+    req: &Request<Incoming>,
+    hub: &Hub,
+    cert: Option<usize>,
+) -> Result<(usize, Mode), &'static str> {
+    if req.method() != Method::CONNECT {
+        return Err("405");
+    }
+    match req.extensions().get::<Protocol>().map(Protocol::as_str) {
+        Some("connect-ip") => {
+            if single(req.headers(), "capsule-protocol") != Some(b"?1") {
+                return Err("400");
+            }
+            let path = req.uri().path_and_query().ok_or("404")?.as_str();
+            let id = tunnel::standard_peer(
+                hub,
+                path.as_bytes(),
+                single(req.headers(), "authorization"),
+            )?;
+            Ok((id, Mode::Standard))
+        }
+        None if single(req.headers(), "cf-connect-proto") == Some(b"cf-connect-ip") => {
+            cert.map(|id| (id, Mode::Cloudflare)).ok_or("403")
+        }
+        _ => Err("404"),
+    }
+}
+fn request(
+    mut req: Request<Incoming>,
+    hub: Arc<Hub>,
+    cert: Option<usize>,
+) -> Response<Empty<Bytes>> {
+    let accepted = authorize(&req, &hub, cert).and_then(|(id, mode)| {
+        hub.register(id, crate::router::Transport::H2)
+            .map(|(lease, rx)| (id, mode, lease, rx))
+            .ok_or("409")
+    });
+    let (id, mode, lease, rx) = match accepted {
+        Ok(s) => s,
+        Err(status) => {
+            let mut response = Response::builder().status(status);
+            if status == "401" {
+                response = response.header("www-authenticate", "Basic realm=\"meshscale\"");
+            }
+            return response.body(Empty::new()).unwrap();
+        }
+    };
+    let upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let _lease = lease;
+        if let Ok(io) = upgrade.await {
+            eprintln!("H2 CONNECT-IP: peer {id}");
+            if let Err(e) = session(TokioIo::new(io), hub, id, mode, rx).await {
+                eprintln!("H2 tunnel closed: {e}");
+            }
+        }
+    });
+    Response::builder()
+        .header("capsule-protocol", "?1")
+        .body(Empty::new())
+        .unwrap()
+}
+async fn session(
+    io: TokioIo<hyper::upgrade::Upgraded>,
+    hub: Arc<Hub>,
+    id: usize,
+    mode: Mode,
+    mut packets: mpsc::Receiver<Vec<u8>>,
+) -> Result<()> {
+    let (mut rd, mut wr) = tokio::io::split(io);
+    let (tx, mut replies) = mpsc::channel::<Bytes>(8);
+    let upload = async {
+        let mut pending = BytesMut::new();
+        let mut chunk = [0; 8192];
+        loop {
+            let n = rd.read(&mut chunk).await?;
+            if n == 0 {
+                ensure!(pending.is_empty(), "truncated capsule");
+                return Ok(());
+            }
+            pending.extend_from_slice(&chunk[..n]);
+            while let Some((ty, data)) = capsule::next(&mut pending)? {
+                match mode {
+                    Mode::Standard => {
+                        if let Some(reply) = tunnel::on_capsule(&hub, id, ty, &data).await? {
+                            tx.send(reply).await?;
+                        }
+                    }
+                    // mihomo H2's type-0 capsule contains raw IP, NOT a Context ID.
+                    Mode::Cloudflare if ty == 0 => hub.route_peer_packet(id, &data).await?,
+                    Mode::Cloudflare => {}
+                }
+            }
+        }
+    };
+    let download = async {
+        if matches!(mode, Mode::Standard) {
+            for frame in tunnel::settings(&hub, id)? {
+                wr.write_all(&frame).await?;
+            }
+        }
+        loop {
+            let frame = tokio::select! {
+                Some(reply) = replies.recv() => reply,
+                packet = packets.recv() => {
+                    let Some(packet) = packet else {return Ok(())};
+                    capsule::packet(packet, matches!(mode, Mode::Standard))
+                }
+            };
+            wr.write_all(&frame).await?;
+        }
+    };
+    tokio::select! {r=upload=>r,r=download=>r}
+}

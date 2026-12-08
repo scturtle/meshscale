@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Offline Linux test: two independent kernels' network stacks, no production identities.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+if [[ ${1:-} != --inside ]]; then exec unshare -Urnm "$0" --inside; fi
+export LC_ALL=C
+umask 077
+mount --make-rprivate /
+mount -t tmpfs tmpfs /run  # ip netns names below must never appear on the host
+ip link set lo up
+w=$(mktemp -d); pids=()
+cleanup() {
+    rc=$?; trap - EXIT
+    for p in "${pids[@]}"; do kill "$p" 2>/dev/null || :; done; wait || :
+    if ((rc)); then tail -n 12 "$w"/*.log 2>/dev/null || :; fi
+    rm -rf "$w"; exit "$rc"
+}; trap cleanup EXIT
+bins=${BINS:-$root/target/x86_64-unknown-linux-musl/debug}
+for i in 1 2; do
+    ip netns add "node$i"; ip link add "edge$i" type veth peer name wan netns "node$i"
+    ip addr add "192.0.2.$((4*i+1))/30" dev "edge$i"; ip link set "edge$i" up
+    ip -n "node$i" addr add "192.0.2.$((4*i+2))/30" dev wan
+    ip -n "node$i" link set wan up; ip -n "node$i" link set lo up
+done
+python3 "$root/tests/native_profiles.py" "$root" "$w"
+"$bins/meshscale" "$w/srv.json" >"$w/server.log" 2>&1 & pids+=($!)
+for _ in {1..40}; do if ss -Hlnt 'sport = :4443' |grep -q .; then break; fi; sleep .1; done
+if ip netns exec node1 "$bins/meshscale-client" "$w/wrong.json" >"$w/negative.log" 2>&1; then echo 'accepted wrong server pin' >&2; exit 1; fi
+grep -q 'pinned TLS handshake' "$w/negative.log"; ! ip -n node1 link show msmesh0 >/dev/null 2>&1 || exit 1
+for i in 1 2; do ip netns exec "node$i" "$bins/meshscale-client" "$w/node$i.json" >"$w/client$i.log" 2>&1 & pids+=($!); done
+for i in 1 2; do for _ in {1..40}; do if ip -n "node$i" link show msmesh0 >/dev/null 2>&1; then break; fi; sleep .1; done; done
+for pair in 'node1 4' 'node2 2'; do
+    read -r ns other <<<"$pair"
+    ip netns exec "$ns" ping -n -c 2 -W 2 "10.77.0.$other" >/dev/null
+    ip netns exec "$ns" ping -6 -n -c 2 -W 2 "fd77::$other" >/dev/null
+    echo "$ns -> peer .$other: IPv4/IPv6 ICMP OK"
+done
+# A normal host TCP listener, not a SOCKS port or an inbound forward configured in the client.
+ip netns exec node2 python3 -c 'import socket,sys; s=socket.socket();s.bind(("10.77.0.4",2222));s.listen();open(sys.argv[1],"w").close();c,_=s.accept();c.sendall(b"mesh-tcp-ok\n");c.close()' "$w/listening" & pids+=($!)
+for _ in {1..30}; do [[ -f $w/listening ]] && break; sleep .1; done
+ip netns exec node1 python3 -c 'import socket; s=socket.create_connection(("10.77.0.4",2222),3); assert s.makefile("rb").readline()==b"mesh-tcp-ok\n"'; echo 'ordinary inbound host TCP OK'

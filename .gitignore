@@ -1,0 +1,12 @@
+/target/
+/demo/
+/home/
+*.key
+# Generated identities/configs are deployment data, not examples to commit.
+client.json
+server.json
+sing-box.json
+mihomo*.yaml
+/clients/
+/endpoint.json
+__pycache__/
