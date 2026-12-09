@@ -14,7 +14,7 @@ def associate(port, echo_port):
         addr_size = {1: 4, 4: 16}[reply[3]]
         stream.read(addr_size)
         relay_port = int.from_bytes(stream.read(2), 'big')
-        prefix = b'\0\0\0\x01' + socket.inet_aton('10.77.0.1') + echo_port.to_bytes(2, 'big')
+        prefix = b'\0\0\0\x01' + socket.inet_aton('100.112.77.1') + echo_port.to_bytes(2, 'big')
         payload = b'meshscale-udp' * 64
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
             client.settimeout(3)
@@ -24,7 +24,7 @@ def associate(port, echo_port):
 
 
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as echo:
-    echo.bind(('10.77.0.1', 0))
+    echo.bind(('100.112.77.1', 0))
 
     def serve():
         for _ in range(2):

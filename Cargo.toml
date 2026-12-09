@@ -22,7 +22,3 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync",
 tokio-boring = "5"
 tokio-quiche = { version = "0.23", default-features = false }
 tun-rs = { version = "2", features = ["async_tokio"] }
-
-# datagram-socket 0.8.1 constructs libc::msghdr with a literal, which fails on musl.
-[patch.crates-io]
-datagram-socket = { path = "vendor/datagram-socket" }

@@ -77,19 +77,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now "meshscale-client@$NODE.service"
 ```
 
-认证成功后才创建 `msmesh0`，真实地址与服务端登记一致。`client.json` 的 `peer` 包含公网入口、SNI、双向认证密钥和本机地址；`meshscale-tun` 指定直连网段，可用 `device` 自定义接口名。两端无需设置 SOCKS、改 DNS、开启系统 IP 转发或做 NAT。反过来，这也意味着 **mesh 内其他已授权节点可以访问本机监听的服务**；用主机防火墙控制 `msmesh0` 上的入站流量。
+认证成功后才创建 `msmesh0`，真实地址与服务端登记一致。`client.json` 的 `peer` 包含公网入口、SNI、双向认证密钥和本机地址；`tun.ipv4`、`tun.ipv6` 指定直连网段，可用 `tun.device` 自定义接口名。未设置 `tun` 时，客户端从 `peer` 地址推导 IPv4 `/24` 和 IPv6 `/64` 网段。两端无需设置 SOCKS、改 DNS、开启系统 IP 转发或做 NAT。反过来，这也意味着 **mesh 内其他已授权节点可以访问本机监听的服务**；用主机防火墙控制 `msmesh0` 上的入站流量。
 
 ## 4. 验证与日常维护
 
-以下以 `node-b = 10.77.0.3 / fd77::3` 为例，在 `node-a` 执行：
+以下以 `node-b = 100.112.77.3 / fd7a:115c:a1e0:77::3` 为例，在 `node-a` 执行：
 
 ```sh
 ip -br addr show msmesh0
-ip route get 10.77.0.3             # 应为 dev msmesh0，源地址为 node-a 的 mesh 地址
+ip route get 100.112.77.3             # 应为 dev msmesh0，源地址为 node-a 的 mesh 地址
 ip route get 1.1.1.1               # 应仍走原来的出口
-ping -c 2 10.77.0.3
-ping -6 -c 2 fd77::3
-ssh user@10.77.0.3                 # 使用对端已有 SSH 用户/密钥，并正常验证主机指纹
+ping -c 2 100.112.77.3
+ping -6 -c 2 fd7a:115c:a1e0:77::3
+ssh user@100.112.77.3                 # 使用对端已有 SSH 用户/密钥，并正常验证主机指纹
 ```
 
 在 `node-b` 用 `node-a` 的地址反向验证。若连接失败，按顺序检查：
@@ -105,6 +105,6 @@ ssh user@10.77.0.3                 # 使用对端已有 SSH 用户/密钥，并�
 
 ### 已有配置
 
-- 不要重新 `init` 或因更新管理脚本而重发凭据。旧 `clients/*/mihomo.yaml`（本工具生成的 JSON 格式、`network: h2`）可直接由原生客户端读取；其 mihomo `tun`/规则不会被套用。`list` 的类型表示**磁盘上的配置格式**，不代表正在运行的程序。
+- 不要重新 `init` 或因更新管理脚本而重发凭据。原生客户端只读取原生 JSON 配置；若从现有 mihomo 节点切换，把入口、密钥和节点地址填入 `peer`，在 `tun` 指定本机 mesh 网段即可沿用原身份。`list` 的类型表示**磁盘上的配置格式**，不代表正在运行的程序。
 - 老安装若没有 `endpoint.json`，新增设备时显式传 `--host`，或在 `server.json` 旁放 `{"host":"mesh.example.org","port":443}`。已有客户端不会被改写。已有正常运行的 unit 不需要改名或替换。
 - 只需代理时，可用 `add NAME sing-box` 或 `add NAME mihomo`；这两种应用配置不要与原生系统 TUN 的双向入站能力混淆。H3 或本地自签 demo 见[测试说明](../tests/README.md)。

@@ -95,8 +95,8 @@ def generate(folder, server, args):
             networks = [ipaddress.ip_interface(a).network for a in server['tun']['addresses']]
             if not any(n.version == 4 for n in networks):
                 raise ValueError('原生客户端需要 IPv4 隧道地址')
-            tun = {f'ipv{n.version}-network': str(n) for n in networks}
-            write(folder / 'client.json', {'peer': proxy, 'meshscale-tun': tun})
+            tun = {f'ipv{n.version}': str(n) for n in networks}
+            write(folder / 'client.json', {'peer': proxy, 'tun': tun})
         else:
             proxy.update(name='mesh', type='masque', network='h2', mtu=1280, udp=True)
             config = {'mixed-port': args.local_port or 1082, 'mode': 'rule', 'ipv6': True,
@@ -124,7 +124,7 @@ def initialize(args):
         raise ValueError('已有配置；不会覆盖，请用 list/add 管理现有设备')
     cred = '/run/credentials/meshscale.service'
     server = {'listen': '127.0.0.1:4443', 'certificate': f'{cred}/cert.pem', 'private_key': f'{cred}/key.pem',
-              'tun': {'name': 'mesh0', 'addresses': ['10.77.0.1/24', 'fd77::1/64'], 'routes': []}, 'peers': []}
+              'tun': {'name': 'mesh0', 'addresses': ['100.112.77.1/24', 'fd7a:115c:a1e0:77::1/64'], 'routes': []}, 'peers': []}
     with tempfile.TemporaryDirectory(dir=ROOT, prefix='.init-') as tmp:
         staged = Path(tmp)
         folder = staged / 'clients' / args.name

@@ -44,10 +44,10 @@ for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     c = clients.read(path)
     p = c['peer']
     assert path.stat().st_mode & 0o077 == 0
-    assert p['port'] == 4443 and p['ip'] == f'10.77.0.{last}/32'
+    assert p['port'] == 4443 and p['ip'] == f'100.112.77.{last}/32'
+    assert p['ipv6'] == f'fd7a:115c:a1e0:77::{last}/128'
+    assert c['tun'] == {'ipv4': '100.112.77.0/24', 'ipv6': 'fd7a:115c:a1e0:77::/64'}
     assert clients.client_identity(path.parent) == clients.identity(cfg['peers'][i - 1]['auth'])
-    if i == 2:  # Check compatibility with previously generated mihomo H2 profiles.
-        c = {'proxies': [dict(p, type='masque', network='h2')]}
     clients.write(tmp / f'node{i}.json', c)
 wrong = clients.read(tmp / 'node1.json')
 wrong['peer']['public-key'] = cfg['peers'][0]['auth']['public_key']

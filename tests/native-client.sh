@@ -15,7 +15,7 @@ cleanup() {
     if ((rc)); then tail -n 12 "$w"/*.log 2>/dev/null || :; fi
     rm -rf "$w"; exit "$rc"
 }; trap cleanup EXIT
-bins=${BINS:-$root/target/x86_64-unknown-linux-musl/debug}
+bins=${BINS:-$root/target/debug}
 for i in 1 2; do
     ip netns add "node$i"; ip link add "edge$i" type veth peer name wan netns "node$i"
     ip addr add "192.0.2.$((4*i+1))/30" dev "edge$i"; ip link set "edge$i" up
@@ -31,11 +31,11 @@ for i in 1 2; do ip netns exec "node$i" "$bins/meshscale-client" "$w/node$i.json
 for i in 1 2; do for _ in {1..40}; do if ip -n "node$i" link show msmesh0 >/dev/null 2>&1; then break; fi; sleep .1; done; done
 for pair in 'node1 4' 'node2 2'; do
     read -r ns other <<<"$pair"
-    ip netns exec "$ns" ping -n -c 2 -W 2 "10.77.0.$other" >/dev/null
-    ip netns exec "$ns" ping -6 -n -c 2 -W 2 "fd77::$other" >/dev/null
+    ip netns exec "$ns" ping -n -c 2 -W 2 "100.112.77.$other" >/dev/null
+    ip netns exec "$ns" ping -6 -n -c 2 -W 2 "fd7a:115c:a1e0:77::$other" >/dev/null
     echo "$ns -> peer .$other: IPv4/IPv6 ICMP OK"
 done
 # A normal host TCP listener, not a SOCKS port or an inbound forward configured in the client.
-ip netns exec node2 python3 -c 'import socket,sys; s=socket.socket();s.bind(("10.77.0.4",2222));s.listen();open(sys.argv[1],"w").close();c,_=s.accept();c.sendall(b"mesh-tcp-ok\n");c.close()' "$w/listening" & pids+=($!)
+ip netns exec node2 python3 -c 'import socket,sys; s=socket.socket();s.bind(("100.112.77.4",2222));s.listen();open(sys.argv[1],"w").close();c,_=s.accept();c.sendall(b"mesh-tcp-ok\n");c.close()' "$w/listening" & pids+=($!)
 for _ in {1..30}; do [[ -f $w/listening ]] && break; sleep .1; done
-ip netns exec node1 python3 -c 'import socket; s=socket.create_connection(("10.77.0.4",2222),3); assert s.makefile("rb").readline()==b"mesh-tcp-ok\n"'; echo 'ordinary inbound host TCP OK'
+ip netns exec node1 python3 -c 'import socket; s=socket.create_connection(("100.112.77.4",2222),3); assert s.makefile("rb").readline()==b"mesh-tcp-ok\n"'; echo 'ordinary inbound host TCP OK'

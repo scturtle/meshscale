@@ -40,10 +40,10 @@ def pub(name):
 password = secrets.token_urlsafe(32)
 save('server.json', {
     'listen': '127.0.0.1:4443', 'certificate': str(out / 'server.crt'), 'private_key': str(out / 'server.key'),
-    'tun': {'name': 'mesh0', 'addresses': ['10.77.0.1/24', 'fd77::1/64'], 'routes': []},
+    'tun': {'name': 'mesh0', 'addresses': ['100.112.77.1/24', 'fd7a:115c:a1e0:77::1/64'], 'routes': []},
     'peers': [
-        {'addresses': ['10.77.0.2', 'fd77::2'], 'auth': {'type': 'basic', 'username': 'sing', 'password': password}},
-        {'addresses': ['10.77.0.3', 'fd77::3'], 'auth': {'type': 'spki', 'public_key': pub('mihomo')},
+        {'addresses': ['100.112.77.2', 'fd7a:115c:a1e0:77::2'], 'auth': {'type': 'basic', 'username': 'sing', 'password': password}},
+        {'addresses': ['100.112.77.3', 'fd7a:115c:a1e0:77::3'], 'auth': {'type': 'spki', 'public_key': pub('mihomo')},
          'l4_targets': ['127.0.0.1:8041']}]})
 save('sing-box.json', {
     'inbounds': [{'type': 'mixed', 'listen': '127.0.0.1', 'listen_port': 1081}],
@@ -61,7 +61,7 @@ mihomo = {
     'mixed-port': 1082, 'mode': 'rule', 'ipv6': True,
     'proxies': [{'name': 'mesh', 'type': 'masque', 'server': '127.0.0.1', 'port': 4443, 'sni': 'localhost',
                  'public-key': pub('server'), 'private-key': b64(openssl('ec', '-in', 'mihomo.key', '-outform', 'DER')),
-                 'ip': '10.77.0.3/32', 'ipv6': 'fd77::3/128', 'mtu': 1280, 'udp': True}],
+                 'ip': '100.112.77.3/32', 'ipv6': 'fd7a:115c:a1e0:77::3/128', 'mtu': 1280, 'udp': True}],
     'rules': ['MATCH,mesh']}
 save('mihomo.yaml', mihomo)
 mihomo['proxies'][0]['network'] = 'h2'

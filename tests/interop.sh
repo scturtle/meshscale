@@ -18,10 +18,10 @@ trap cleanup EXIT
 ip link set lo up
 python3 "$root/examples/generate.py" "$tmp/demo"
 cd "$tmp/demo"
-"${SERVER:-$root/target/x86_64-unknown-linux-musl/debug/meshscale}" server.json >"$tmp/server.log" 2>&1 & pids+=($!)
+"${SERVER:-$root/target/debug/meshscale}" server.json >"$tmp/server.log" 2>&1 & pids+=($!)
 for i in {1..40}; do ip link show mesh0 >/dev/null 2>&1 && break; sleep 0.1; done
 mkdir "$tmp/www"; head -c 262144 /dev/urandom >"$tmp/www/probe"
-python3 -m http.server 8040 --bind 10.77.0.1 --directory "$tmp/www" >"$tmp/http.log" 2>&1 & pids+=($!)
+python3 -m http.server 8040 --bind 100.112.77.1 --directory "$tmp/www" >"$tmp/http.log" 2>&1 & pids+=($!)
 python3 -m http.server 8041 --bind 127.0.0.1 --directory "$tmp/www" >"$tmp/peer-service.log" 2>&1 & pids+=($!)
 # Try unregistered credentials before legitimate clients take their address leases.
 python3 - <<'PY'
@@ -45,7 +45,7 @@ local mode=$1 bad_sing bad_mh
 "$MIHOMO" -d "$PWD" -f "bad-mihomo-$mode.yaml" >"$tmp/bad-mihomo-$mode.log" 2>&1 & bad_mh=$!; pids+=("$bad_mh")
 for port in 1081 1082; do
     for i in {1..40}; do (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null && break; sleep 0.1; done
-    if curl -fsS --noproxy '' --socks5 "127.0.0.1:$port" --max-time 2 http://10.77.0.1:8040/probe -o /dev/null 2>/dev/null; then
+    if curl -fsS --noproxy '' --socks5 "127.0.0.1:$port" --max-time 2 http://100.112.77.1:8040/probe -o /dev/null 2>/dev/null; then
         echo "unexpected success with invalid credential on $port" >&2; exit 1
     fi
 done
@@ -68,11 +68,11 @@ probe() {
     "$ok" || exit 1
     echo "SOCKS $port -> $url: 256 KiB OK"
 }
-probe 1081 http://10.77.0.1:8040
-probe 1082 http://10.77.0.1:8040
+probe 1081 http://100.112.77.1:8040
+probe 1082 http://100.112.77.1:8040
 # Peer-to-peer path: mihomo -> hub -> sing-box endpoint -> local service.
-probe 1082 http://10.77.0.2:8041
-probe 1082 'http://[fd77::2]:8041'
+probe 1082 http://100.112.77.2:8041
+probe 1082 'http://[fd7a:115c:a1e0:77::2]:8041'
 python3 "$root/tests/udp.py"
 grep -q 'H3 CONNECT-IP: peer 0' "$tmp/server.log"
 grep -q 'H3 CONNECT-IP: peer 1' "$tmp/server.log"
@@ -80,7 +80,7 @@ grep -q 'H3 CONNECT-IP: peer 1' "$tmp/server.log"
 mkdir "$tmp/l4"
 "$MIHOMO" -d "$tmp/l4" -f "$PWD/mihomo-l4.yaml" >"$tmp/l4.log" 2>&1 & pids+=($!)
 probe 1083 http://127.0.0.1:8041
-if curl -fsS --noproxy '' --socks5 127.0.0.1:1083 --max-time 3 http://10.77.0.1:8040/probe -o /dev/null; then
+if curl -fsS --noproxy '' --socks5 127.0.0.1:1083 --max-time 3 http://100.112.77.1:8040/probe -o /dev/null; then
     echo 'L4 proxy reached non-allowlisted destination' >&2; exit 1
 fi
 grep -q '403' "$tmp/l4.log"
@@ -93,9 +93,9 @@ iptables -I OUTPUT -p udp --dport 4443 -j REJECT
 blocked_udp=true
 "$SING_BOX" run -c sing-box.json >"$tmp/sing-h2.log" 2>&1 & pids+=($!)
 "$MIHOMO" -d "$PWD" -f mihomo-h2.yaml >"$tmp/mihomo-h2.log" 2>&1 & pids+=($!)
-probe 1081 http://10.77.0.1:8040
-probe 1082 http://10.77.0.1:8040
-probe 1082 'http://[fd77::2]:8041'
+probe 1081 http://100.112.77.1:8040
+probe 1082 http://100.112.77.1:8040
+probe 1082 'http://[fd7a:115c:a1e0:77::2]:8041'
 python3 "$root/tests/udp.py"
 grep -q 'H2 CONNECT-IP: peer 0' "$tmp/server.log"
 grep -q 'H2 CONNECT-IP: peer 1' "$tmp/server.log"

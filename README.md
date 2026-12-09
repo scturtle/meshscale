@@ -8,16 +8,17 @@ node-a  msmesh0 (.2) ── TLS/H2 ──┐
 node-b  msmesh0 (.3) ── TLS/H2 ──┘                                            mesh0 (.1)
 ```
 
-这里的域名和节点名均为示例。默认网络是 `10.77.0.0/24`、`fd77::/64`；客户端只添加这两个网段的直连路由，不接管 DNS 或默认路由。公网 `443/UDP` 可以继续给其他服务使用。
+这里的域名和节点名均为示例。默认网络是 `100.112.77.0/24`、`fd7a:115c:a1e0:77::/64`；客户端只添加这两个网段的直连路由，不接管 DNS 或默认路由。它们位于 Tailscale 使用的地址范围内，和真实 Tailscale 或其他 VPN 共存时请先排查路由冲突。公网 `443/UDP` 可以继续给其他服务使用。
 
 ## 构建
 
+在 glibc Linux 上，使用宿主机的 Rust target 构建（x86_64 上通常是 `x86_64-unknown-linux-gnu`）：
+
 ```sh
-rustup target add x86_64-unknown-linux-musl
 cargo build --release --locked --bins
 ```
 
-构建机需要 Rust stable、CMake、Clang/libclang 和带静态 libstdc++ 的 musl 工具链，`x86_64-linux-musl-gcc`、`x86_64-linux-musl-g++` 应在 `PATH` 中。`target/x86_64-unknown-linux-musl/release/` 下会得到两个静态程序：公网主机安装 `meshscale`，节点安装 `meshscale-client`。
+构建机需要 Rust stable、CMake、C/C++ 编译器和 Clang/libclang。默认产物在 `target/release/`：公网主机安装 `meshscale`，节点安装 `meshscale-client`。两者动态链接系统库；跨发行版部署时，建议在目标机器或兼容的较旧发行版上构建，并在目标机运行 `ldd` 检查依赖。
 
 ## 使用
 
@@ -33,6 +34,6 @@ cargo build --release --locked --bins
 | `deploy/` | 生产部署步骤、systemd 单元、nginx 分流片段 |
 | `examples/generate.py` | **仅限本地 demo**：生成短期自签证书及 sing-box/mihomo 互操作配置 |
 
-服务端也支持 sing-box、mihomo、H3 和受白名单限制的 `h3-l4proxy`。这些是代理客户端或可选入口，不是节点双向 SSH 的前提。已有的 JSON 格式 mihomo H2 配置仍可交给原生客户端，无需重发密钥。
+服务端也支持 sing-box、mihomo、H3 和受白名单限制的 `h3-l4proxy`。这些是代理客户端或可选入口，不是节点双向 SSH 的前提。原生客户端使用包含 `peer` 和可选 `tun` 的 `client.json`。
 
 [构建检查、单元测试与隔离网络互测](tests/README.md)
