@@ -1,5 +1,5 @@
 //! Meshscale's SPKI-authenticated H2 CONNECT mode (also used by mihomo).
-use super::profile::Peer;
+use crate::Peer;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boring::{

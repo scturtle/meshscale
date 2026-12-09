@@ -24,13 +24,29 @@ def cli(*args):
     clients.main()
 
 
-cli('init', 'node-a', '--host', '192.0.2.5', '--port', '4443')
-cli('add', 'proxy', 'sing-box')  # exercise a third identity and its removal
-cli('add', 'node-b', '--host', '192.0.2.9')
+cli('init')
+assert clients.read(clients.SERVER)['peers'] == []
+assert not clients.CLIENTS.exists() and not (tmp / 'endpoint.json').exists()
 cli('list')
-cli('remove', 'proxy')
 try:
-    cli('init', 'node-a')
+    cli('add', 'node-a')
+except ValueError as exc:
+    assert '--host' in str(exc)
+else:
+    raise AssertionError('first add accepted a missing host')
+assert clients.resolve_endpoint('mesh.example.org') == ('mesh.example.org', 443, 'mesh.example.org')
+assert clients.resolve_endpoint('[2001:db8::1]:8443') == ('2001:db8::1', 8443, '2001:db8::1')
+cli('add', 'node-a', '--host', '192.0.2.5:4443')
+cli('add', 'temporary')
+folder = clients.CLIENTS / 'temporary'
+assert [p.name for p in folder.iterdir()] == ['client.json']
+ep = clients.read(folder / 'client.json')['peer']
+assert (ep['server'], ep['port'], ep['sni']) == ('192.0.2.5', 4443, '192.0.2.5')
+cli('add', 'node-b', '--host', '192.0.2.9:4443')
+cli('list')
+cli('remove', 'temporary')
+try:
+    cli('init')
 except ValueError:
     pass
 else:
@@ -44,6 +60,7 @@ for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     c = clients.read(path)
     p = c['peer']
     assert path.stat().st_mode & 0o077 == 0
+    assert p['server'] == ('192.0.2.5' if i == 1 else '192.0.2.9')
     assert p['port'] == 4443 and p['ip'] == f'100.112.77.{last}/32'
     assert p['ipv6'] == f'fd7a:115c:a1e0:77::{last}/128'
     assert c['tun'] == {'ipv4': '100.112.77.0/24', 'ipv6': 'fd7a:115c:a1e0:77::/64'}

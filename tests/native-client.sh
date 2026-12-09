@@ -22,7 +22,7 @@ for i in 1 2; do
     ip -n "node$i" addr add "192.0.2.$((4*i+2))/30" dev wan
     ip -n "node$i" link set wan up; ip -n "node$i" link set lo up
 done
-python3 "$root/tests/native_profiles.py" "$root" "$w"
+python3 "$root/tests/helpers/native_profiles.py" "$root" "$w"
 "$bins/meshscale" "$w/srv.json" >"$w/server.log" 2>&1 & pids+=($!)
 for _ in {1..40}; do if ss -Hlnt 'sport = :4443' |grep -q .; then break; fi; sleep .1; done
 if ip netns exec node1 "$bins/meshscale-client" "$w/wrong.json" >"$w/negative.log" 2>&1; then echo 'accepted wrong server pin' >&2; exit 1; fi

@@ -4,6 +4,14 @@ version = "0.1.0"
 edition = "2024"
 default-run = "meshscale"
 
+[[bin]]
+name = "meshscale"
+path = "src/meshscale.rs"
+
+[[bin]]
+name = "meshscale-client"
+path = "src/meshscale-client.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"

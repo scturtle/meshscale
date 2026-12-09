@@ -1,4 +1,5 @@
-use crate::{capsule, l4, router::Hub, tls, tunnel};
+//! HTTP/3 listener for CONNECT-IP and allowlisted TCP CONNECT.
+use crate::{capsule, router::Hub, tls, tunnel};
 use anyhow::{Context, Result, ensure};
 use boring::ssl::SslContextBuilder;
 use bytes::{Bytes, BytesMut};
@@ -6,10 +7,17 @@ use datagram_socket::DgramBuffer;
 use futures::{SinkExt, StreamExt};
 use quiche::h3::{Header, NameValue};
 use std::{
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{net::UdpSocket, task::JoinSet};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpStream, UdpSocket},
+    sync::Semaphore,
+    task::JoinSet,
+    time::timeout,
+};
 use tokio_quiche::{
     ConnectionParams, InitialQuicConnection, ServerH3Driver,
     http3::{
@@ -97,7 +105,7 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     }
     anyhow::bail!("QUIC listener stopped")
 }
-pub(crate) fn header<'a>(req: &'a [Header], key: &[u8]) -> Option<&'a [u8]> {
+fn header<'a>(req: &'a [Header], key: &[u8]) -> Option<&'a [u8]> {
     let mut matches = req.iter().filter(|h| h.name() == key);
     let val = matches.next()?.value();
     matches.next().is_none().then_some(val)
@@ -124,7 +132,7 @@ async fn session(req: IncomingH3Headers, hub: Arc<Hub>, cert: Option<usize>) -> 
     if header(&req.headers, b":method") == Some(b"CONNECT")
         && !req.headers.iter().any(|h| h.name() == b":protocol")
     {
-        return l4::serve(req, &hub, cert).await;
+        return serve_l4(req, &hub, cert).await;
     }
     let authorized = authorize(&req.headers, &hub, cert).and_then(|id| {
         hub.register(id, crate::router::Transport::H3)
@@ -192,7 +200,7 @@ async fn run_ip(
     }
     Ok(())
 }
-pub(crate) async fn reject(mut req: IncomingH3Headers, status: &str) -> Result<()> {
+async fn reject(mut req: IncomingH3Headers, status: &str) -> Result<()> {
     let mut headers = vec![Header::new(b":status", status.as_bytes())];
     if status == "401" {
         headers.push(Header::new(
@@ -204,5 +212,79 @@ pub(crate) async fn reject(mut req: IncomingH3Headers, status: &str) -> Result<(
     req.send
         .send(OutboundFrame::Body(Bytes::new(), true))
         .await?;
+    Ok(())
+}
+
+static L4_CONNECTIONS: Semaphore = Semaphore::const_new(128);
+
+/// One ordinary CONNECT stream per allowlisted TCP target.
+async fn serve_l4(mut req: IncomingH3Headers, hub: &Hub, cert: Option<usize>) -> Result<()> {
+    let Some(peer) = cert else {
+        return reject(req, "403").await;
+    };
+    let allowed = &hub.cfg.peers[peer].l4_targets;
+    if allowed.is_empty() {
+        return reject(req, "403").await;
+    }
+    // mihomo resolves DNS locally. Dial the exact checked address (no second lookup).
+    let Some(target) = header(&req.headers, b":authority")
+        .and_then(|h| std::str::from_utf8(h).ok())
+        .and_then(|h| h.parse::<SocketAddr>().ok())
+    else {
+        return reject(req, "400").await;
+    };
+    if !allowed.contains(&target) {
+        return reject(req, "403").await;
+    }
+    let Ok(_permit) = L4_CONNECTIONS.try_acquire() else {
+        return reject(req, "503").await;
+    };
+    let socket = match timeout(Duration::from_secs(8), TcpStream::connect(target)).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => return reject(req, "502").await,
+        Err(_) => return reject(req, "504").await,
+    };
+    let (mut rd, mut wr) = socket.into_split();
+    req.send
+        .send(OutboundFrame::Headers(
+            vec![Header::new(b":status", b"200")],
+            None,
+        ))
+        .await?;
+    // Don't cancel the opposite pump on FIN: a TCP server may reply only after EOF.
+    let upload = async {
+        let mut fin = req.read_fin;
+        while !fin {
+            let Some(InboundFrame::Body(bytes, end)) = req.recv.recv().await else {
+                anyhow::bail!("CONNECT upload reset")
+            };
+            wr.write_all(&bytes).await?;
+            fin = end;
+        }
+        wr.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let download = async {
+        let sender = req
+            .send
+            .get_ref()
+            .context("closed CONNECT response")?
+            .clone();
+        let mut buf = [0u8; 16384];
+        loop {
+            let n = tokio::select! { r=rd.read(&mut buf)=>r?, _=sender.closed()=>anyhow::bail!("CONNECT response reset") };
+            req.send
+                .send(OutboundFrame::Body(
+                    Bytes::copy_from_slice(&buf[..n]),
+                    n == 0,
+                ))
+                .await?;
+            if n == 0 {
+                break;
+            }
+        }
+        Ok(())
+    };
+    tokio::try_join!(upload, download)?;
     Ok(())
 }

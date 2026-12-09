@@ -22,7 +22,7 @@ def save(name, obj):
 
 
 if len(sys.argv) != 2:
-    sys.exit('usage: python3 examples/generate.py NEW_DIRECTORY')
+    sys.exit('usage: python3 scripts/generate.py NEW_DIRECTORY')
 os.umask(0o077)
 out = Path(sys.argv[1]).absolute()
 out.mkdir()  # Never overwrite existing credentials.
@@ -64,12 +64,4 @@ mihomo = {
                  'ip': '100.112.77.3/32', 'ipv6': 'fd7a:115c:a1e0:77::3/128', 'mtu': 1280, 'udp': True}],
     'rules': ['MATCH,mesh']}
 save('mihomo.yaml', mihomo)
-mihomo['proxies'][0]['network'] = 'h2'
-save('mihomo-h2.yaml', mihomo)
-mihomo['mixed-port'] = 1083
-proxy = mihomo['proxies'][0]
-proxy.update(network='h3-l4proxy', udp=False)
-for key in ('ip', 'ipv6', 'mtu'):
-    del proxy[key]
-save('mihomo-l4.yaml', mihomo)
 print(out)

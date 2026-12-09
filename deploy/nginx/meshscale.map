@@ -1,3 +1,0 @@
-# Include INSIDE the existing stream map $ssl_preread_server_name $backend_name.
-# proxy_pass $backend_name accepts either an upstream group or a numeric IP:port.
-mesh.example.org 127.0.0.1:4443;
