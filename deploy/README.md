@@ -33,6 +33,21 @@ sudo install -m 644 deploy/systemd/meshscale-client@.service /etc/systemd/system
 sudo systemctl daemon-reload && sudo systemctl enable --now "meshscale-client@$NODE.service"
 ```
 
+### 可选：mihomo 经服务器访问 IPv4 公网
+
+在 `/srv/meshscale/server.json` 的 `tun.routes` 中加入 `"0.0.0.0/0"`，然后在服务端执行（替换为实际 mesh 网段和出口网卡）：
+
+```sh
+MESH_NET=100.112.77.0/24
+WAN=ens5
+sudo systemctl restart meshscale.service
+sudo sysctl -w net.ipv4.ip_forward=1
+sudo iptables -t nat -C POSTROUTING -s "$MESH_NET" -o "$WAN" -j MASQUERADE 2>/dev/null ||
+  sudo iptables -t nat -A POSTROUTING -s "$MESH_NET" -o "$WAN" -j MASQUERADE
+```
+
+防火墙需允许转发及回包，并限制不应访问的内网。用 mihomo 经 mesh 访问 `https://1.1.1.1/cdn-cgi/trace`，确认 `ip=` 为服务器出口 IP 后，持久化 sysctl 和防火墙规则。
+
 ## 4. 验证与日常维护
 
 服务端用 `/srv/meshscale/clients.py list` 查看地址，从一台节点 `ping` 另一台的 mesh 地址。撤销设备用 `/srv/meshscale/clients.py remove node-b`。运行中的服务增删设备时会短暂断线，管理员需能执行 `sudo -n systemctl restart meshscale.service`。
