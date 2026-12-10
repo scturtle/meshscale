@@ -22,6 +22,15 @@ for i in 1 2; do
     ip -n "node$i" addr add "192.0.2.$((4*i+2))/30" dev wan
     ip -n "node$i" link set wan up; ip -n "node$i" link set lo up
 done
+# Optional throughput run: shape only node1's outer H2 link, never the TUN.
+if [[ -n ${BENCH_DELAY_MS:-} ]]; then
+    [[ $BENCH_DELAY_MS =~ ^[0-9]+$ ]] || { echo 'BENCH_DELAY_MS must be a non-negative integer' >&2; exit 1; }
+    command -v iperf3 >/dev/null || { echo 'benchmark requires iperf3' >&2; exit 1; }
+    if [[ $BENCH_DELAY_MS != 0 ]]; then
+        tc qdisc add dev edge1 root netem delay "${BENCH_DELAY_MS}ms" limit 20000
+        ip netns exec node1 tc qdisc add dev wan root netem delay "${BENCH_DELAY_MS}ms" limit 20000
+    fi
+fi
 python3 "$root/tests/helpers/native_profiles.py" "$root" "$w"
 "$bins/meshscale" "$w/srv.json" >"$w/server.log" 2>&1 & pids+=($!)
 for _ in {1..40}; do if ss -Hlnt 'sport = :4443' |grep -q .; then break; fi; sleep .1; done
@@ -39,3 +48,10 @@ done
 ip netns exec node2 python3 -c 'import socket,sys; s=socket.socket();s.bind(("100.112.77.4",2222));s.listen();open(sys.argv[1],"w").close();c,_=s.accept();c.sendall(b"mesh-tcp-ok\n");c.close()' "$w/listening" & pids+=($!)
 for _ in {1..30}; do [[ -f $w/listening ]] && break; sleep .1; done
 ip netns exec node1 python3 -c 'import socket; s=socket.create_connection(("100.112.77.4",2222),3); assert s.makefile("rb").readline()==b"mesh-tcp-ok\n"'; echo 'ordinary inbound host TCP OK'
+
+if [[ -n ${BENCH_DELAY_MS:-} ]]; then
+    ip netns exec node2 iperf3 -s -B 100.112.77.4 >"$w/iperf.log" 2>&1 & pids+=($!)
+    for _ in {1..40}; do if ip netns exec node2 ss -Hlnt 'sport = :5201' | grep -q .; then break; fi; sleep .1; done
+    ip netns exec node1 ping -q -c 4 -i .1 100.112.77.4
+    python3 "$root/tests/helpers/native_bench.py"
+fi

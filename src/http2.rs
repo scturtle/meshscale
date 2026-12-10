@@ -32,6 +32,8 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
         let Ok(permit) = connections.clone().try_acquire_owned() else {
             continue;
         };
+        // Batch queued capsules ourselves; don't hold small writes waiting for a TCP ACK.
+        let _ = socket.set_nodelay(true);
         let handshake = SslStreamBuilder::new(Ssl::new(&ctx)?, socket);
         let hub = hub.clone();
         tokio::spawn(async move {
@@ -138,14 +140,12 @@ async fn session(
     let (tx, mut replies) = mpsc::channel::<Bytes>(8);
     let upload = async {
         let mut pending = BytesMut::new();
-        let mut chunk = [0; 8192];
         loop {
-            let n = rd.read(&mut chunk).await?;
-            if n == 0 {
+            pending.reserve(capsule::H2_IO_CHUNK);
+            if rd.read_buf(&mut pending).await? == 0 {
                 ensure!(pending.is_empty(), "truncated capsule");
                 return Ok(());
             }
-            pending.extend_from_slice(&chunk[..n]);
             while let Some((ty, data)) = capsule::next(&mut pending)? {
                 match mode {
                     Mode::Standard => {
@@ -161,20 +161,27 @@ async fn session(
         }
     };
     let download = async {
-        if matches!(mode, Mode::Standard) {
+        let context_id = matches!(mode, Mode::Standard);
+        if context_id {
             for frame in tunnel::settings(&hub, id)? {
                 wr.write_all(&frame).await?;
             }
         }
+        let mut ready = Vec::with_capacity(capsule::H2_BATCH_PACKETS);
+        let mut batch = Vec::with_capacity(capsule::H2_IO_CHUNK);
         loop {
-            let frame = tokio::select! {
-                Some(reply) = replies.recv() => reply,
-                packet = packets.recv() => {
-                    let Some(packet) = packet else {return Ok(())};
-                    capsule::packet(packet, matches!(mode, Mode::Standard))
+            tokio::select! {
+                Some(reply) = replies.recv() => wr.write_all(&reply).await?,
+                // recv_many waits for one packet, not a full batch.
+                n = packets.recv_many(&mut ready, capsule::H2_BATCH_PACKETS) => {
+                    if n == 0 { return Ok(()) }
+                    batch.clear();
+                    for packet in ready.drain(..) {
+                        capsule::append_packet(&mut batch, &packet, context_id);
+                    }
+                    wr.write_all(&batch).await?;
                 }
-            };
-            wr.write_all(&frame).await?;
+            }
         }
     };
     tokio::select! {r=upload=>r,r=download=>r}

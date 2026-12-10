@@ -134,21 +134,29 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
     let (mut rd, mut wr) = tokio::io::split(stream);
     let upload = async {
         let mut packet = [0; MTU + 1];
+        let mut batch = Vec::with_capacity(capsule::H2_IO_CHUNK);
         loop {
-            let n = tun.recv(&mut packet).await?;
-            if endpoints(&packet[..n]).is_some_and(|(s, d)| local(s) && mesh(d)) {
-                wr.write_all(&capsule::packet(packet[..n].to_vec(), false))
-                    .await?;
+            tun.readable().await?;
+            batch.clear();
+            // Drain what's ready; don't wait for more packets to fill the batch.
+            for _ in 0..capsule::H2_BATCH_PACKETS {
+                let n = match tun.try_recv(&mut packet) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e.into()),
+                };
+                if endpoints(&packet[..n]).is_some_and(|(s, d)| local(s) && mesh(d)) {
+                    capsule::append_packet(&mut batch, &packet[..n], false);
+                }
             }
+            wr.write_all(&batch).await?;
         }
     };
     let download = async {
         let mut buf = BytesMut::new();
-        let mut chunk = [0; 4096];
         loop {
-            let n = rd.read(&mut chunk).await?;
-            ensure!(n > 0, "server closed tunnel");
-            buf.extend_from_slice(&chunk[..n]);
+            buf.reserve(capsule::H2_IO_CHUNK);
+            ensure!(rd.read_buf(&mut buf).await? > 0, "server closed tunnel");
             while let Some((ty, packet)) = capsule::next(&mut buf)? {
                 // Never inject packets bound for the host's LAN, even when IP forwarding is enabled.
                 if ty == 0 && endpoints(&packet).is_some_and(|(s, d)| mesh(s) && local(d)) {

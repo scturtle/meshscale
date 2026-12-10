@@ -1,8 +1,14 @@
 //! RFC 9297 capsules carried on the CONNECT stream, independent of DATA boundaries.
+use crate::packet::MTU;
 use anyhow::{Context, Result, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use ipnet::IpNet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+// Fit a batch in one default HTTP/2 DATA frame. At this MTU the capsule adds
+// at most four bytes: a type, a two-byte length, and an optional Context ID.
+pub const H2_IO_CHUNK: usize = 16 * 1024;
+pub const H2_BATCH_PACKETS: usize = H2_IO_CHUNK / (MTU + 4);
 
 pub fn varint(buf: &mut &[u8]) -> Option<u64> {
     let first = *buf.first()?;
@@ -43,16 +49,14 @@ fn frame(ty: u8, payload: Vec<u8>) -> Bytes {
     buf.extend(payload);
     buf.into()
 }
-/// Standard H2 DATAGRAM capsules prefix IP with Context ID 0; mihomo H2 omits it.
-pub fn packet(packet: Vec<u8>, context_id: bool) -> Bytes {
-    let mut out = Vec::with_capacity(packet.len() + 8);
+/// Append one DATAGRAM capsule. Standard H2 prefixes IP with Context ID 0; mihomo H2 omits it.
+pub fn append_packet(out: &mut Vec<u8>, packet: &[u8], context_id: bool) {
     out.push(0);
-    put((packet.len() + usize::from(context_id)) as u64, &mut out);
+    put((packet.len() + usize::from(context_id)) as u64, out);
     if context_id {
-        out.push(0)
+        out.push(0);
     }
-    out.extend(packet);
-    out.into()
+    out.extend_from_slice(packet);
 }
 fn addr(out: &mut Vec<u8>, ip: IpAddr) {
     match ip {
@@ -122,6 +126,27 @@ mod tests {
         );
         assert_eq!(next(&mut b).unwrap().unwrap().0, 3);
         assert!(b.is_empty());
+    }
+    #[test]
+    fn batched_packets_round_trip_in_both_modes() {
+        for context_id in [false, true] {
+            let mut batch = Vec::with_capacity(H2_IO_CHUNK);
+            for i in 1..=H2_BATCH_PACKETS {
+                append_packet(&mut batch, &[i as u8; MTU], context_id);
+            }
+            assert!(batch.len() <= H2_IO_CHUNK);
+
+            let mut input = BytesMut::from(batch.as_slice());
+            for i in 1..=H2_BATCH_PACKETS {
+                let (ty, payload) = next(&mut input).unwrap().unwrap();
+                assert_eq!(ty, 0);
+                if context_id {
+                    assert_eq!(payload[0], 0);
+                }
+                assert_eq!(&payload[usize::from(context_id)..], &[i as u8; MTU]);
+            }
+            assert!(input.is_empty());
+        }
     }
     #[test]
     fn address_request_ids() {
