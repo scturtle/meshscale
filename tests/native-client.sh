@@ -22,7 +22,7 @@ for i in 1 2; do
     ip -n "node$i" addr add "192.0.2.$((4*i+2))/30" dev wan
     ip -n "node$i" link set wan up; ip -n "node$i" link set lo up
 done
-# Optional throughput run: shape only node1's outer H2 link, never the TUN.
+# Optional throughput run: shape only node1's outer tunnel link, never the TUN.
 if [[ -n ${BENCH_DELAY_MS:-} ]]; then
     [[ $BENCH_DELAY_MS =~ ^[0-9]+$ ]] || { echo 'BENCH_DELAY_MS must be a non-negative integer' >&2; exit 1; }
     command -v iperf3 >/dev/null || { echo 'benchmark requires iperf3' >&2; exit 1; }
@@ -36,6 +36,8 @@ python3 "$root/tests/helpers/native_profiles.py" "$root" "$w"
 for _ in {1..40}; do if ss -Hlnt 'sport = :4443' |grep -q .; then break; fi; sleep .1; done
 if ip netns exec node1 "$bins/meshscale-client" "$w/wrong.json" >"$w/negative.log" 2>&1; then echo 'accepted wrong server pin' >&2; exit 1; fi
 grep -q 'pinned TLS handshake' "$w/negative.log"; ! ip -n node1 link show msmesh0 >/dev/null 2>&1 || exit 1
+if ip netns exec node1 "$bins/meshscale-client" "$w/revoked.json" >"$w/revoked.log" 2>&1; then echo 'accepted revoked client identity' >&2; exit 1; fi
+! ip -n node1 link show msmesh0 >/dev/null 2>&1 || exit 1
 for i in 1 2; do ip netns exec "node$i" "$bins/meshscale-client" "$w/node$i.json" >"$w/client$i.log" 2>&1 & pids+=($!); done
 for i in 1 2; do for _ in {1..40}; do if ip -n "node$i" link show msmesh0 >/dev/null 2>&1; then break; fi; sleep .1; done; done
 for pair in 'node1 4' 'node2 2'; do
@@ -44,14 +46,23 @@ for pair in 'node1 4' 'node2 2'; do
     ip netns exec "$ns" ping -6 -n -c 2 -W 2 "fd7a:115c:a1e0:77::$other" >/dev/null
     echo "$ns -> peer .$other: IPv4/IPv6 ICMP OK"
 done
+protocol=${NATIVE_NETWORK:-h2}
+[[ $(grep -c "${protocol^^} CONNECT-IP: peer" "$w/server.log") == 2 ]]
+# A full MTU packet must fit in one H3 datagram, not just a short ping.
+ip netns exec node1 ping -6 -M do -s 1232 -c 1 -W 2 fd7a:115c:a1e0:77::4 >/dev/null
 # A normal host TCP listener, not a SOCKS port or an inbound forward configured in the client.
 ip netns exec node2 python3 -c 'import socket,sys; s=socket.socket();s.bind(("100.112.77.4",2222));s.listen();open(sys.argv[1],"w").close();c,_=s.accept();c.sendall(b"mesh-tcp-ok\n");c.close()' "$w/listening" & pids+=($!)
 for _ in {1..30}; do [[ -f $w/listening ]] && break; sleep .1; done
 ip netns exec node1 python3 -c 'import socket; s=socket.create_connection(("100.112.77.4",2222),3); assert s.makefile("rb").readline()==b"mesh-tcp-ok\n"'; echo 'ordinary inbound host TCP OK'
 
 if [[ -n ${BENCH_DELAY_MS:-} ]]; then
-    ip netns exec node2 iperf3 -s -B 100.112.77.4 >"$w/iperf.log" 2>&1 & pids+=($!)
-    for _ in {1..40}; do if ip netns exec node2 ss -Hlnt 'sport = :5201' | grep -q .; then break; fi; sleep .1; done
-    ip netns exec node1 ping -q -c 4 -i .1 100.112.77.4
-    python3 "$root/tests/helpers/native_bench.py"
+    case ${BENCH_TARGET:-peer} in
+        hub) dst=100.112.77.1; at=();;
+        peer) dst=100.112.77.4; at=(ip netns exec node2);;
+        *) echo 'BENCH_TARGET must be hub or peer' >&2; exit 1;;
+    esac
+    "${at[@]}" iperf3 -s -B "$dst" >"$w/iperf.log" 2>&1 & pids+=($!)
+    for _ in {1..40}; do if "${at[@]}" ss -Hlnt 'sport = :5201' | grep -q .; then break; fi; sleep .1; done
+    ip netns exec node1 iperf3 -c "$dst" -t 10 -i 0
+    ip netns exec node1 iperf3 -c "$dst" -t 10 -i 0 -R
 fi

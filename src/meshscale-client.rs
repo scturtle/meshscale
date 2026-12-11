@@ -1,5 +1,7 @@
-//! Linux system TUN ↔ authenticated H2 tunnel. No DNS or policy-routing changes.
+//! Linux system TUN ↔ authenticated CONNECT-IP. No DNS or policy-routing changes.
 mod client_h2;
+mod client_h3;
+mod client_tls;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
@@ -26,6 +28,8 @@ struct Profile {
 #[derive(Deserialize)]
 #[serde(rename_all = "kebab-case")]
 struct Peer {
+    #[serde(default)]
+    network: Network,
     server: String,
     port: u16,
     sni: String,
@@ -33,6 +37,23 @@ struct Peer {
     private_key: String,
     ip: Ipv4Net,
     ipv6: Option<Ipv6Net>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum Network {
+    #[default]
+    H2,
+    H3,
+}
+
+impl Peer {
+    fn authority(&self) -> String {
+        match self.server.parse::<std::net::Ipv6Addr>() {
+            Ok(v6) => format!("[{v6}]:{}", self.port),
+            Err(_) => format!("{}:{}", self.server, self.port),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -104,9 +125,18 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
             "IPv6 identity outside selected mesh network"
         );
     }
-    let stream = timeout(Duration::from_secs(15), client_h2::connect(p))
-        .await
-        .context("H2 setup timed out")??;
+    enum Session {
+        H2(hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>),
+        H3(client_h3::Session),
+    }
+    let session = timeout(Duration::from_secs(15), async {
+        match p.network {
+            Network::H2 => client_h2::connect(p).await.map(Session::H2),
+            Network::H3 => client_h3::connect(p).await.map(Session::H3),
+        }
+    })
+    .await
+    .with_context(|| format!("{:?} setup timed out", p.network))??;
     let mut builder = DeviceBuilder::new().name(&t.device).mtu(MTU as u16).ipv4(
         p.ip.addr(),
         t.ipv4_network.prefix_len(),
@@ -119,17 +149,29 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
         .build_async()
         .context("create system TUN (requires CAP_NET_ADMIN)")?;
     eprintln!(
-        "{}: {} connected to {}:{} (H2)",
+        "{}: {} connected to {}:{} ({:?})",
         t.device,
         p.ip.addr(),
         p.server,
-        p.port
+        p.port,
+        p.network
     );
     let local =
         |ip| ip == IpAddr::V4(p.ip.addr()) || p.ipv6.is_some_and(|n| ip == IpAddr::V6(n.addr()));
     let mesh = |ip| match ip {
         IpAddr::V4(v) => t.ipv4_network.contains(&v),
         IpAddr::V6(v) => p.ipv6.is_some() && t.ipv6_network.contains(&v),
+    };
+    let outbound = |packet: &[u8]| endpoints(packet).is_some_and(|(s, d)| local(s) && mesh(d));
+    let inbound = |packet: &[u8]| endpoints(packet).is_some_and(|(s, d)| mesh(s) && local(d));
+    let stream = match session {
+        Session::H2(stream) => stream,
+        Session::H3(session) => {
+            return tokio::select! {
+                r = session.run(&tun, outbound, inbound) => r,
+                r = tokio::signal::ctrl_c() => Ok(r?),
+            };
+        }
     };
     let (mut rd, mut wr) = tokio::io::split(stream);
     let upload = async {
@@ -145,11 +187,13 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e.into()),
                 };
-                if endpoints(&packet[..n]).is_some_and(|(s, d)| local(s) && mesh(d)) {
+                if outbound(&packet[..n]) {
                     capsule::append_packet(&mut batch, &packet[..n], false);
                 }
             }
-            wr.write_all(&batch).await?;
+            if !batch.is_empty() {
+                wr.write_all(&batch).await?;
+            }
         }
     };
     let download = async {
@@ -159,7 +203,7 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
             ensure!(rd.read_buf(&mut buf).await? > 0, "server closed tunnel");
             while let Some((ty, packet)) = capsule::next(&mut buf)? {
                 // Never inject packets bound for the host's LAN, even when IP forwarding is enabled.
-                if ty == 0 && endpoints(&packet).is_some_and(|(s, d)| mesh(s) && local(d)) {
+                if ty == 0 && inbound(&packet) {
                     tun.send(&packet).await?;
                 }
             }
@@ -191,6 +235,23 @@ mod tests {
             "public-key": "test", "private-key": "test",
             "ip": "100.112.77.4/32", "ipv6": "fd7a:115c:a1e0:77::4/128"
         })
+    }
+
+    #[test]
+    fn selects_transport_without_fallback() -> Result<()> {
+        let mut profile = json!({"peer": peer()});
+        assert_eq!(
+            parse(&serde_json::to_vec(&profile)?)?.0.network,
+            Network::H2
+        );
+        profile["peer"]["network"] = json!("h3");
+        assert_eq!(
+            parse(&serde_json::to_vec(&profile)?)?.0.network,
+            Network::H3
+        );
+        profile["peer"]["network"] = json!("h3-l4proxy");
+        assert!(parse(&serde_json::to_vec(&profile)?).is_err());
+        Ok(())
     }
 
     #[test]

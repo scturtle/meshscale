@@ -3,8 +3,8 @@ use crate::{capsule, router::Hub, tls, tunnel};
 use anyhow::{Context, Result, ensure};
 use boring::ssl::SslContextBuilder;
 use bytes::{Bytes, BytesMut};
-use datagram_socket::DgramBuffer;
 use futures::{SinkExt, StreamExt};
+use meshscale::h3::{ip_datagram, transport_settings};
 use quiche::h3::{Header, NameValue};
 use std::{
     net::SocketAddr,
@@ -26,7 +26,7 @@ use tokio_quiche::{
     },
     metrics::DefaultMetrics,
     quic::ConnectionHook,
-    settings::{CertificateKind, Hooks, QuicSettings, TlsCertificatePaths},
+    settings::{CertificateKind, Hooks, TlsCertificatePaths},
 };
 
 // tokio-quiche requests one context per listening socket. Build it up front so
@@ -50,16 +50,8 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     let hooks = Hooks {
         connection_hook: Some(Arc::new(Tls(Mutex::new(Some(tls))))),
     };
-    let mut q = QuicSettings::default();
-    q.alpn = vec![b"h3".to_vec()];
-    q.enable_early_data = false;
-    q.enable_dgram = true;
-    q.verify_peer = false;
-    q.max_send_udp_payload_size = 1400;
-    q.max_recv_udp_payload_size = 65527;
+    let mut q = transport_settings();
     q.initial_max_streams_bidi = 8;
-    q.handshake_timeout = Some(Duration::from_secs(10));
-    q.max_idle_timeout = Some(Duration::from_secs(90));
     let socket = UdpSocket::bind(hub.cfg.listen).await?;
     let mut listeners = tokio_quiche::listen(
         [socket],
@@ -191,10 +183,7 @@ async fn run_ip(
             }
             packet = packets.recv() => {
                 let Some(packet) = packet else { break };
-                let mut data = Vec::with_capacity(packet.len() + 1);
-                data.push(0); // Context ID 0; tokio-quiche supplies the Quarter Stream ID.
-                data.extend(packet);
-                flow.send.send(OutboundFrame::Datagram(DgramBuffer::from_slice(&data), flow.flow_id)).await?;
+                flow.send.send(OutboundFrame::Datagram(ip_datagram(&packet), flow.flow_id)).await?;
             }
         }
     }

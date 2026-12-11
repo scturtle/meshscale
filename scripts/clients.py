@@ -194,7 +194,7 @@ def main():
     add = cmds.add_parser('add', help='创建独立身份、分配 IP 并生成客户端配置')
     cmds.add_parser('init', help='首次部署：仅生成 server.json')
     add.add_argument('name', metavar='NAME')
-    add.add_argument('--host', metavar='HOST[:PORT]', help='公网 H2 入口（省略端口用 443，不传则沿用已有设备）')
+    add.add_argument('--host', metavar='HOST[:PORT]', help='公网 mesh 入口（省略端口用 443，不传则沿用已有设备）')
     cmds.add_parser('remove', help='撤销身份并删除对应客户端文件').add_argument('name', metavar='NAME')
     args = parser.parse_args()
     os.umask(0o077)

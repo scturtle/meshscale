@@ -40,7 +40,8 @@ cli('add', 'node-a', '--host', '192.0.2.5:4443')
 cli('add', 'temporary')
 folder = clients.CLIENTS / 'temporary'
 assert [p.name for p in folder.iterdir()] == ['client.json']
-ep = clients.read(folder / 'client.json')['peer']
+revoked = clients.read(folder / 'client.json')
+ep = revoked['peer']
 assert (ep['server'], ep['port'], ep['sni']) == ('192.0.2.5', 4443, '192.0.2.5')
 cli('add', 'node-b', '--host', '192.0.2.9:4443')
 cli('list')
@@ -65,7 +66,12 @@ for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     assert p['ipv6'] == f'fd7a:115c:a1e0:77::{last}/128'
     assert c['tun'] == {'ipv4': '100.112.77.0/24', 'ipv6': 'fd7a:115c:a1e0:77::/64'}
     assert clients.client_identity(path.parent) == clients.identity(cfg['peers'][i - 1]['auth'])
+    if protocol := os.environ.get('NATIVE_NETWORK'):
+        p['network'] = protocol
     clients.write(tmp / f'node{i}.json', c)
 wrong = clients.read(tmp / 'node1.json')
 wrong['peer']['public-key'] = cfg['peers'][0]['auth']['public_key']
 clients.write(tmp / 'wrong.json', wrong)
+if protocol := os.environ.get('NATIVE_NETWORK'):
+    ep['network'] = protocol
+clients.write(tmp / 'revoked.json', revoked)

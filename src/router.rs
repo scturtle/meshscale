@@ -1,7 +1,6 @@
 use crate::config::{Access, Config};
 use anyhow::Result;
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
 use tun_rs::{AsyncDevice, DeviceBuilder};
@@ -22,7 +21,6 @@ pub enum Transport {
 struct Slot {
     transport: Transport,
     tx: mpsc::Sender<Vec<u8>>,
-    full_drops: AtomicU64,
     revoked: Notify,
 }
 pub struct Lease {
@@ -43,11 +41,6 @@ impl Drop for Lease {
             .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
         {
             slots[self.id] = None;
-        }
-        drop(slots);
-        let dropped = self.slot.full_drops.load(Ordering::Relaxed);
-        if dropped != 0 {
-            eprintln!("peer {}: queue full, dropped {dropped} packets", self.id);
         }
     }
 }
@@ -96,7 +89,6 @@ impl Hub {
         let slot = Arc::new(Slot {
             transport,
             tx,
-            full_drops: AtomicU64::new(0),
             revoked: Notify::new(),
         });
         slots[id] = Some(slot.clone());
@@ -110,10 +102,9 @@ impl Hub {
         ))
     }
     fn deliver(&self, id: usize, packet: Vec<u8>) {
-        if let Some(slot) = &self.slots.lock().unwrap()[id]
-            && let Err(mpsc::error::TrySendError::Full(_)) = slot.tx.try_send(packet)
-        {
-            slot.full_drops.fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = &self.slots.lock().unwrap()[id] {
+            // A full peer queue must not block delivery to other peers.
+            let _ = slot.tx.try_send(packet);
         }
     }
     pub async fn route_peer_packet(&self, id: usize, data: &[u8]) -> Result<()> {
@@ -198,13 +189,6 @@ mod tests {
         assert!(hub.register(1, Transport::H3).is_none());
         hub.route_peer_packet(0, &packet).await.unwrap();
         assert!(new_rx.try_recv().is_ok());
-        for _ in 0..=new_rx.max_capacity() {
-            hub.deliver(1, Vec::new());
-        }
-        assert_eq!(new_lease.slot.full_drops.load(Ordering::Relaxed), 1);
-        new_rx.close();
-        hub.deliver(1, Vec::new()); // Closed is not a congestion drop.
-        assert_eq!(new_lease.slot.full_drops.load(Ordering::Relaxed), 1);
         drop(new_lease);
         assert!(hub.register(1, Transport::H3).is_some());
     }

@@ -18,6 +18,8 @@ use tokio::{
 };
 use tokio_boring::SslStreamBuilder;
 
+const H2_RECV_WINDOW: u32 = 2 * 1024 * 1024;
+
 pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     let mut builder = tls::context(&hub)?;
     builder.set_alpn_select_callback(|_, offer| {
@@ -50,6 +52,8 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
             });
             let _ = http2::Builder::new(TokioExecutor::new())
                 .enable_connect_protocol()
+                .initial_connection_window_size(H2_RECV_WINDOW)
+                .initial_stream_window_size(H2_RECV_WINDOW)
                 .max_concurrent_streams(8)
                 .max_header_list_size(16384)
                 .serve_connection(TokioIo::new(stream), service)

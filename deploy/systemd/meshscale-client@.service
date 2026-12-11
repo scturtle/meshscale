@@ -1,5 +1,5 @@
 [Unit]
-Description=Meshscale native H2/TUN client (%i)
+Description=Meshscale native CONNECT-IP/TUN client (%i)
 Wants=network-online.target
 After=network-online.target
 
