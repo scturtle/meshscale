@@ -33,6 +33,29 @@ sudo install -m 644 deploy/systemd/meshscale-client@.service /etc/systemd/system
 sudo systemctl daemon-reload && sudo systemctl enable --now "meshscale-client@$NODE.service"
 ```
 
+### 可选：原生客户端连接 sing-box 的 H2 CONNECT-IP 服务端
+
+`clients.py` 生成的私钥配置继续使用原有模式。要连接 sing-box 的 `masque-server`（启用 TLS、HTTP/2 和用户认证），改用下面的 `client.json`，不要再填 `private-key`、`ip` 或 `ipv6`：
+
+```json
+{
+  "peer": {
+    "server": "mesh.example.org", "port": 443, "sni": "mesh.example.org",
+    "public-key": "替换为服务端证书的 Base64 SPKI",
+    "username": "node-a", "password": "替换为该用户的密码"
+  },
+  "tun": {"ipv4": "100.112.77.0/24", "ipv6": "fd7a:115c:a1e0:77::/64"}
+}
+```
+
+从可信的服务端证书提取公钥（不是证书指纹），通过安全渠道分发：
+
+```sh
+openssl x509 -in /etc/cert/cert.pem -pubkey -noout | openssl pkey -pubin -outform DER | openssl base64 -A
+```
+
+客户端使用标准路径 `/.well-known/masque/ip/*/*/` 和 HTTP Basic，等待服务端下发一个 IPv4 /32 和可选的 IPv6 /128。地址必须属于本地 `tun` 指定的网段（默认值如上）；不会安装服务端通告的其他路由。重连时地址可能变化。此模式也可用于配置了 `basic` 身份的 meshscale 服务端。
+
 ### 可选：mihomo 经服务器访问 IPv4 公网
 
 在 `/srv/meshscale/server.json` 的 `tun.routes` 中加入 `"0.0.0.0/0"`，然后在服务端执行（替换为实际 mesh 网段和出口网卡）：

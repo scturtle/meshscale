@@ -1,4 +1,4 @@
-use crate::Peer;
+use crate::{Auth, Peer};
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boring::{
@@ -11,12 +11,8 @@ use boring::{
     x509::{X509, X509NameBuilder},
 };
 
-/// A pinned server key is the trust anchor (no insecure fallback, even for tests).
-pub(super) fn pinned_context(p: &Peer) -> Result<SslContextBuilder> {
-    let pin = PKey::public_key_from_der(&STANDARD.decode(&p.public_key)?)?;
-    let key = PKey::from_ec_key(EcKey::private_key_from_der(
-        &STANDARD.decode(&p.private_key)?,
-    )?)?;
+fn client_certificate(ctx: &mut SslContextBuilder, private_key: &str) -> Result<()> {
+    let key = PKey::from_ec_key(EcKey::private_key_from_der(&STANDARD.decode(private_key)?)?)?;
     let mut name = X509NameBuilder::new()?;
     name.append_entry_by_text("CN", "meshscale client")?;
     let name = name.build();
@@ -31,10 +27,19 @@ pub(super) fn pinned_context(p: &Peer) -> Result<SslContextBuilder> {
     cert.set_not_before(Asn1Time::days_from_now(0)?.as_ref())?;
     cert.set_not_after(Asn1Time::days_from_now(1)?.as_ref())?;
     cert.sign(&key, MessageDigest::sha256())?;
-    let mut ctx = SslContextBuilder::new(SslMethod::tls())?;
-    ctx.set_min_proto_version(Some(SslVersion::TLS1_3))?;
     ctx.set_certificate(&cert.build())?;
     ctx.set_private_key(&key)?;
+    Ok(())
+}
+
+/// A pinned server key is the trust anchor (no insecure fallback, even for tests).
+pub(super) fn pinned_context(p: &Peer) -> Result<SslContextBuilder> {
+    let pin = PKey::public_key_from_der(&STANDARD.decode(&p.public_key)?)?;
+    let mut ctx = SslContextBuilder::new(SslMethod::tls())?;
+    ctx.set_min_proto_version(Some(SslVersion::TLS1_3))?;
+    if let Auth::Spki { private_key, .. } = &p.auth {
+        client_certificate(&mut ctx, private_key)?;
+    }
     ctx.set_custom_verify_callback(SslVerifyMode::PEER, move |ssl| {
         if ssl
             .peer_certificate()

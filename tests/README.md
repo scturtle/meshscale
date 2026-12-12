@@ -13,13 +13,20 @@
 SING_BOX=/absolute/path/to/sing-box MIHOMO=/absolute/path/to/mihomo ./tests/interop.sh
 ```
 
-原生测试最后会断开 node1 的外层链路并等待 50 秒（空闲 30 秒、等待 PING 应答 15 秒，另留 5 秒余量）。旧链路始终不恢复，确保两端不能靠对方的 TCP 关闭通知清理会话。测试检查旧客户端以失败状态退出，再从 node3 用同一身份重连并 ping 一直空闲的 node2。断网前，同样的登录必须返回 409。此项还需要 `timeout`（GNU coreutils）。
+**标准 H2 CONNECT-IP**：默认原生测试使用私钥认证。下面两种方式改为用户名/密码认证，额外检查错误密码被拒绝、地址分配和双栈互通。第二条命令由脚本在隔离环境启动 sing-box 服务端，不需要 mihomo；可叠加下文的 `BINS` 和 `BENCH_DELAY_MS`。
+
+```sh
+CONNECT_IP=1 ./tests/native-client.sh
+SING_BOX_SERVER=/absolute/path/to/sing-box ./tests/native-client.sh
+```
+
+使用 meshscale 服务端和 H2 时，原生测试最后会断开 node1 的外层链路并等待 50 秒（空闲 30 秒、等待 PING 应答 15 秒，另留 5 秒余量）。旧链路始终不恢复，确保两端不能靠对方的 TCP 关闭通知清理会话。测试检查旧客户端以失败状态退出，再从 node3 用同一身份重连并 ping 一直空闲的 node2。断网前，同样的登录必须返回 409。此项还需要 `timeout`（GNU coreutils）。
 
 默认测试 `target/debug/` 的产物。原生测试可用 `BINS` 指定二进制目录，互操作测试可用 `SERVER` 指定服务端绝对路径。已验证的代理版本为 sing-box v1.15.0-alpha.17、mihomo v1.19.34。
 
-**可选 H2 吞吐对照**：`BENCH_DELAY_MS` 未设置时不测速。设置后，在同一套原生客户端命名空间中用 `iperf3` 单流正向、反向各传 10 秒。该值是 node1 到服务端外层链路的**单向附加延迟**；`25` 对应约 50 ms 额外 RTT，`0` 不加延迟。需要 `iperf3` 和 iproute2 的 `ss`、`tc`；非零延迟另需内核支持 `netem`。比较不同构建时请使用 release 产物，每组重复多次。
+**可选 H2/H3 吞吐对照**：`BENCH_DELAY_MS` 未设置时不测速。设置后，在同一套原生客户端命名空间中用 `iperf3` 单流正向、反向各传 10 秒。该值是 node1 到服务端外层链路的**单向附加延迟**；`25` 对应约 50 ms 额外 RTT，`0` 不加延迟。需要 `iperf3` 和 iproute2 的 `ss`、`tc`；非零延迟另需内核支持 `netem`。比较不同构建时请使用 release 产物，每组重复多次。
 
-每个方向分别输出接收端有效吞吐、iperf 内层 TCP 的发送端重传数，以及传输期间 80 次 ping 的 p95（仅收到的回复）和有效样本数。随后列出同次传输前后的计数器差值：`ss` 读两条 H2 连接各自两端的累计重传段数；`ip -s link` 读两端 TUN 的 RX/TX 丢包；`tc -s qdisc` 读 TUN 和外层 veth 的根队列丢包。**TUN TX 是内核发往本地隧道进程**，不是对端物理链路。计数口径不同，请对照方向和数量级，不要相加。实际部署中还可看服务端日志：若某个 peer 的投递队列曾满，会在该会话结束时单独汇总丢包数（不是每方向的内核计数）。
+默认使用 H2；`NATIVE_NETWORK=h3` 使用私钥认证的 H3，检查满 MTU 的 IPv6 数据报，不与 `CONNECT_IP=1` 或 `SING_BOX_SERVER` 组合。`BENCH_TARGET=peer`（默认）测到另一节点，`BENCH_TARGET=hub` 测到 meshscale 服务端 TUN。两个方向均报告 iperf3 的发送端与接收端统计。
 
 ```sh
 cargo build --release --locked --bins

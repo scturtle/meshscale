@@ -34,9 +34,24 @@ struct Peer {
     port: u16,
     sni: String,
     public_key: String,
-    private_key: String,
-    ip: Ipv4Net,
-    ipv6: Option<Ipv6Net>,
+    #[serde(flatten)]
+    auth: Auth,
+}
+
+// Never fall back from one authentication scheme to the other.
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Auth {
+    Spki {
+        #[serde(rename = "private-key")]
+        private_key: String,
+        ip: Ipv4Net,
+        ipv6: Option<Ipv6Net>,
+    },
+    Basic {
+        username: String,
+        password: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
@@ -82,17 +97,20 @@ fn load_profile(path: &Path) -> Result<(Peer, Tun)> {
 fn parse(contents: &[u8]) -> Result<(Peer, Tun)> {
     let Profile { peer, tun } = serde_json::from_slice(contents)
         .context("expected a native meshscale-client JSON profile")?;
-    // With no TUN settings, infer the usual /24 and /64 from the peer.
-    let tun = match tun {
-        Some(tun) => tun,
-        None => {
-            let mut tun = Tun::default();
-            tun.ipv4_network = Ipv4Net::new(peer.ip.addr(), 24)?.trunc();
-            if let Some(ipv6) = peer.ipv6 {
+    // Infer networks only from static local configuration, never from the server.
+    let tun = match (&peer.auth, tun) {
+        (_, Some(tun)) => tun,
+        (Auth::Spki { ip, ipv6, .. }, None) => {
+            let mut tun = Tun {
+                ipv4_network: Ipv4Net::new(ip.addr(), 24)?.trunc(),
+                ..Tun::default()
+            };
+            if let Some(ipv6) = ipv6 {
                 tun.ipv6_network = Ipv6Net::new(ipv6.addr(), 64)?.trunc();
             }
             tun
         }
+        (Auth::Basic { .. }, None) => Tun::default(),
     };
     Ok((peer, tun))
 }
@@ -111,13 +129,33 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
         "interface {} already exists",
         t.device
     );
+    let standard = matches!(p.auth, Auth::Basic { .. });
+    let mut buf = BytesMut::new();
+    enum Session {
+        H2(hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>),
+        H3(client_h3::Session),
+    }
+    let (session, (ip, ipv6)) = timeout(Duration::from_secs(15), async {
+        match (p.network, &p.auth) {
+            (Network::H2, _) => client_h2::connect(p, &mut buf)
+                .await
+                .map(|(stream, addresses)| (Session::H2(stream), addresses)),
+            (Network::H3, Auth::Spki { ip, ipv6, .. }) => {
+                let session = client_h3::connect(p).await?;
+                Ok((Session::H3(session), (*ip, *ipv6)))
+            }
+            (Network::H3, Auth::Basic { .. }) => bail!("Basic authentication requires H2"),
+        }
+    })
+    .await
+    .with_context(|| format!("{:?} setup timed out", p.network))??;
     ensure!(
         t.ipv4_network.prefix_len() > 0
-            && t.ipv4_network.contains(&p.ip.addr())
-            && p.ip.prefix_len() == 32,
+            && t.ipv4_network.contains(&ip.addr())
+            && ip.prefix_len() == 32,
         "IPv4 identity outside selected mesh network"
     );
-    if let Some(v6) = p.ipv6 {
+    if let Some(v6) = ipv6 {
         ensure!(
             t.ipv6_network.prefix_len() > 0
                 && t.ipv6_network.contains(&v6.addr())
@@ -125,24 +163,12 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
             "IPv6 identity outside selected mesh network"
         );
     }
-    enum Session {
-        H2(hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>),
-        H3(client_h3::Session),
-    }
-    let session = timeout(Duration::from_secs(15), async {
-        match p.network {
-            Network::H2 => client_h2::connect(p).await.map(Session::H2),
-            Network::H3 => client_h3::connect(p).await.map(Session::H3),
-        }
-    })
-    .await
-    .with_context(|| format!("{:?} setup timed out", p.network))??;
     let mut builder = DeviceBuilder::new().name(&t.device).mtu(MTU as u16).ipv4(
-        p.ip.addr(),
+        ip.addr(),
         t.ipv4_network.prefix_len(),
         None,
     );
-    if let Some(v6) = p.ipv6 {
+    if let Some(v6) = ipv6 {
         builder = builder.ipv6(v6.addr(), t.ipv6_network.prefix_len());
     }
     let tun = builder
@@ -151,16 +177,16 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
     eprintln!(
         "{}: {} connected to {}:{} ({:?})",
         t.device,
-        p.ip.addr(),
+        ip.addr(),
         p.server,
         p.port,
         p.network
     );
     let local =
-        |ip| ip == IpAddr::V4(p.ip.addr()) || p.ipv6.is_some_and(|n| ip == IpAddr::V6(n.addr()));
+        |addr| addr == IpAddr::V4(ip.addr()) || ipv6.is_some_and(|n| addr == IpAddr::V6(n.addr()));
     let mesh = |ip| match ip {
         IpAddr::V4(v) => t.ipv4_network.contains(&v),
-        IpAddr::V6(v) => p.ipv6.is_some() && t.ipv6_network.contains(&v),
+        IpAddr::V6(v) => ipv6.is_some() && t.ipv6_network.contains(&v),
     };
     let outbound = |packet: &[u8]| endpoints(packet).is_some_and(|(s, d)| local(s) && mesh(d));
     let inbound = |packet: &[u8]| endpoints(packet).is_some_and(|(s, d)| mesh(s) && local(d));
@@ -188,7 +214,7 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
                     Err(e) => return Err(e.into()),
                 };
                 if outbound(&packet[..n]) {
-                    capsule::append_packet(&mut batch, &packet[..n], false);
+                    capsule::append_packet(&mut batch, &packet[..n], standard);
                 }
             }
             if !batch.is_empty() {
@@ -197,16 +223,26 @@ async fn run(p: &Peer, t: Tun) -> Result<()> {
         }
     };
     let download = async {
-        let mut buf = BytesMut::new();
         loop {
-            buf.reserve(capsule::H2_IO_CHUNK);
-            ensure!(rd.read_buf(&mut buf).await? > 0, "server closed tunnel");
-            while let Some((ty, packet)) = capsule::next(&mut buf)? {
+            // The read that delivered ADDRESS_ASSIGN may also include packet data.
+            while let Some((ty, data)) = capsule::next(&mut buf)? {
+                if standard && ty == 1 {
+                    ensure!(
+                        client_h2::assignment(&data)? == (ip, ipv6),
+                        "tunnel address changed"
+                    );
+                }
+                let mut packet = &data[..];
+                if ty != 0 || (standard && capsule::varint(&mut packet) != Some(0)) {
+                    continue;
+                }
                 // Never inject packets bound for the host's LAN, even when IP forwarding is enabled.
-                if ty == 0 && inbound(&packet) {
-                    tun.send(&packet).await?;
+                if inbound(packet) {
+                    tun.send(packet).await?;
                 }
             }
+            buf.reserve(capsule::H2_IO_CHUNK);
+            ensure!(rd.read_buf(&mut buf).await? > 0, "server closed tunnel");
         }
     };
     tokio::select! {r=upload=>r,r=download=>r,r=tokio::signal::ctrl_c()=>Ok(r?)}
@@ -273,6 +309,21 @@ mod tests {
         let (_, tun) = parse(&serde_json::to_vec(&profile)?)?;
         assert_eq!(tun.ipv4_network.to_string(), "100.112.77.0/24");
         assert_eq!(tun.ipv6_network.to_string(), "fd7a:115c:a1e0:77::/64");
+        Ok(())
+    }
+
+    #[test]
+    fn basic_auth_does_not_accept_static_credentials() -> Result<()> {
+        let mut profile = json!({"peer":{
+            "server":"mesh.example.org", "port":443, "sni":"mesh.example.org",
+            "public-key":"test", "username":"alice", "password":"secret"
+        }});
+        let (peer, _) = parse(&serde_json::to_vec(&profile)?)?;
+        assert!(matches!(peer.auth, Auth::Basic { .. }));
+        profile["peer"]["ip"] = json!("100.112.77.2/32");
+        assert!(parse(&serde_json::to_vec(&profile)?).is_err());
+        profile["peer"]["private-key"] = json!("test");
+        assert!(parse(&serde_json::to_vec(&profile)?).is_err());
         Ok(())
     }
 

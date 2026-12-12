@@ -1,6 +1,7 @@
 """Prepare disposable profiles for native-client.sh using the production provisioning code."""
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -55,7 +56,12 @@ else:
 
 cfg = clients.read(clients.SERVER)
 cfg.update(listen='0.0.0.0:4443', certificate=str(cert), private_key=str(key))
-clients.write(tmp / 'srv.json', cfg)
+sing_box = os.environ.get('SING_BOX_SERVER')
+standard = sing_box or os.environ.get('CONNECT_IP') == '1'
+protocol = os.environ.get('NATIVE_NETWORK')
+if standard and protocol not in (None, 'h2'):
+    raise ValueError('CONNECT_IP and SING_BOX_SERVER require H2')
+users = []
 for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     path = clients.CLIENTS / name / 'client.json'
     c = clients.read(path)
@@ -66,8 +72,12 @@ for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     assert p['ipv6'] == f'fd7a:115c:a1e0:77::{last}/128'
     assert c['tun'] == {'ipv4': '100.112.77.0/24', 'ipv6': 'fd7a:115c:a1e0:77::/64'}
     assert clients.client_identity(path.parent) == clients.identity(cfg['peers'][i - 1]['auth'])
-    if protocol := os.environ.get('NATIVE_NETWORK'):
-        p['network'] = protocol
+    if standard:
+        user = {'username': name, 'password': secrets.token_urlsafe(24)}
+        users.append(user)
+        c['peer'] = {k: p[k] for k in ('server', 'port', 'sni', 'public-key')} | user
+    if protocol:
+        c['peer']['network'] = protocol
     clients.write(tmp / f'node{i}.json', c)
 # Same identity on a second outer path; node1's original TCP connection stays cut.
 moved = clients.read(tmp / 'node1.json')
@@ -76,6 +86,21 @@ clients.write(tmp / 'node3.json', moved)
 wrong = clients.read(tmp / 'node1.json')
 wrong['peer']['public-key'] = cfg['peers'][0]['auth']['public_key']
 clients.write(tmp / 'wrong.json', wrong)
-if protocol := os.environ.get('NATIVE_NETWORK'):
+if protocol:
     ep['network'] = protocol
 clients.write(tmp / 'revoked.json', revoked)
+
+if standard:
+    wrong = clients.read(tmp / 'node1.json')
+    wrong['peer']['password'] += '-invalid'
+    clients.write(tmp / 'bad-password.json', wrong)
+    for peer, user in zip(cfg['peers'], users, strict=True):
+        peer['auth'] = {'type': 'basic', **user}
+if sing_box:
+    cfg = {'endpoints': [{
+        'type': 'masque-server', 'tag': 'mesh', 'version': 2, 'mtu': 1280,
+        'listen': '0.0.0.0', 'listen_port': 4443, 'users': users,
+        'address': cfg['tun']['addresses'],
+        'tls': {'enabled': True, 'certificate_path': str(cert), 'key_path': str(key)},
+    }]}
+clients.write(tmp / 'srv.json', cfg)
