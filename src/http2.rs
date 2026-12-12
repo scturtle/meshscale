@@ -8,7 +8,7 @@ use hyper::{
     HeaderMap, Method, Request, Response, body::Incoming, ext::Protocol, server::conn::http2,
     service::service_fn,
 };
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{convert::Infallible, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -51,6 +51,10 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
                 std::future::ready(Ok::<_, Infallible>(request(req, hub.clone(), cert)))
             });
             let _ = http2::Builder::new(TokioExecutor::new())
+                // Detect lost TCP paths even when no peer is sending IP packets.
+                .timer(TokioTimer::new())
+                .keep_alive_interval(Duration::from_secs(30))
+                .keep_alive_timeout(Duration::from_secs(15))
                 .enable_connect_protocol()
                 .initial_connection_window_size(H2_RECV_WINDOW)
                 .initial_stream_window_size(H2_RECV_WINDOW)

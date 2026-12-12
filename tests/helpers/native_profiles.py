@@ -69,6 +69,10 @@ for i, name, last in [(1, 'node-a', 2), (2, 'node-b', 4)]:
     if protocol := os.environ.get('NATIVE_NETWORK'):
         p['network'] = protocol
     clients.write(tmp / f'node{i}.json', c)
+# Same identity on a second outer path; node1's original TCP connection stays cut.
+moved = clients.read(tmp / 'node1.json')
+moved['peer']['server'] = '192.0.2.13'
+clients.write(tmp / 'node3.json', moved)
 wrong = clients.read(tmp / 'node1.json')
 wrong['peer']['public-key'] = cfg['peers'][0]['auth']['public_key']
 clients.write(tmp / 'wrong.json', wrong)

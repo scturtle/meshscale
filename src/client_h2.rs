@@ -31,6 +31,8 @@ pub(super) async fn connect(p: &Peer) -> Result<TokioIo<hyper::upgrade::Upgraded
         .timer(TokioTimer::new())
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(15))
+        // After CONNECT upgrades and tx drops, Hyper considers this tunnel idle.
+        .keep_alive_while_idle(true)
         .handshake(TokioIo::new(tls))
         .await?;
     tokio::spawn(async move {

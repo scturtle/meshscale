@@ -4,7 +4,7 @@
 
 | 入口 | 验证内容 |
 |---|---|
-| `./tests/native-client.sh` | `clients.py` 生成与撤销身份、服务端公钥校验、两个原生节点间双向 IPv4/IPv6 ping 与 TCP 连通性 |
+| `./tests/native-client.sh` | `clients.py` 生成与撤销身份、服务端公钥校验、双向 IPv4/IPv6 ping 与 TCP 连通性、H2 重复登录保护与断网重连 |
 | `./tests/interop.sh` | sing-box / mihomo 的 H3、H2 认证与回退、TCP/UDP 转发，以及 L4 目标白名单 |
 
 两个脚本自行创建隔离的 Linux 网络命名空间和临时凭据；`helpers/` 中的 Python 脚本由它们调用。需要 `/dev/net/tun`、用户/网络命名空间、iproute2、ping、Python 3 和 OpenSSL。互操作测试还需要 iptables、curl 和两个代理客户端，可显式指定路径：
@@ -12,6 +12,8 @@
 ```sh
 SING_BOX=/absolute/path/to/sing-box MIHOMO=/absolute/path/to/mihomo ./tests/interop.sh
 ```
+
+原生测试最后会断开 node1 的外层链路并等待 50 秒（空闲 30 秒、等待 PING 应答 15 秒，另留 5 秒余量）。旧链路始终不恢复，确保两端不能靠对方的 TCP 关闭通知清理会话。测试检查旧客户端以失败状态退出，再从 node3 用同一身份重连并 ping 一直空闲的 node2。断网前，同样的登录必须返回 409。此项还需要 `timeout`（GNU coreutils）。
 
 默认测试 `target/debug/` 的产物。原生测试可用 `BINS` 指定二进制目录，互操作测试可用 `SERVER` 指定服务端绝对路径。已验证的代理版本为 sing-box v1.15.0-alpha.17、mihomo v1.19.34。
 

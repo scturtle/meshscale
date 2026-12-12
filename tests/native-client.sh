@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline Linux test: two independent kernels' network stacks, no production identities.
+# Offline Linux test: isolated network stacks, no production identities.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 if [[ ${1:-} != --inside ]]; then exec unshare -Urnm "$0" --inside; fi
@@ -16,7 +16,8 @@ cleanup() {
     rm -rf "$w"; exit "$rc"
 }; trap cleanup EXIT
 bins=${BINS:-$root/target/debug}
-for i in 1 2; do
+# node3 is a new network path for node1's identity after a silent disconnect.
+for i in 1 2 3; do
     ip netns add "node$i"; ip link add "edge$i" type veth peer name wan netns "node$i"
     ip addr add "192.0.2.$((4*i+1))/30" dev "edge$i"; ip link set "edge$i" up
     ip -n "node$i" addr add "192.0.2.$((4*i+2))/30" dev wan
@@ -38,8 +39,19 @@ if ip netns exec node1 "$bins/meshscale-client" "$w/wrong.json" >"$w/negative.lo
 grep -q 'pinned TLS handshake' "$w/negative.log"; ! ip -n node1 link show msmesh0 >/dev/null 2>&1 || exit 1
 if ip netns exec node1 "$bins/meshscale-client" "$w/revoked.json" >"$w/revoked.log" 2>&1; then echo 'accepted revoked client identity' >&2; exit 1; fi
 ! ip -n node1 link show msmesh0 >/dev/null 2>&1 || exit 1
-for i in 1 2; do ip netns exec "node$i" "$bins/meshscale-client" "$w/node$i.json" >"$w/client$i.log" 2>&1 & pids+=($!); done
-for i in 1 2; do for _ in {1..40}; do if ip -n "node$i" link show msmesh0 >/dev/null 2>&1; then break; fi; sleep .1; done; done
+start_client() {
+    local i=$1
+    ip netns exec "node$i" "$bins/meshscale-client" "$w/node$i.json" >"$w/client$i.log" 2>&1 &
+    pids+=($!)
+    for _ in {1..40}; do
+        if ip -n "node$i" link show msmesh0 >/dev/null 2>&1; then return; fi
+        sleep .1
+    done
+    echo "node$i: TUN did not appear" >&2; exit 1
+}
+start_client 1
+node1_pid=$!
+start_client 2
 for pair in 'node1 4' 'node2 2'; do
     read -r ns other <<<"$pair"
     ip netns exec "$ns" ping -n -c 2 -W 2 "100.112.77.$other" >/dev/null
@@ -66,3 +78,23 @@ if [[ -n ${BENCH_DELAY_MS:-} ]]; then
     ip netns exec node1 iperf3 -c "$dst" -t 10 -i 0
     ip netns exec node1 iperf3 -c "$dst" -t 10 -i 0 -R
 fi
+
+if [[ $protocol != h2 ]]; then exit 0; fi
+
+# A live peer must not be evicted by a second login with the same credentials.
+if timeout 5 ip netns exec node3 "$bins/meshscale-client" "$w/node3.json" >"$w/duplicate.log" 2>&1; then
+    echo 'duplicate client unexpectedly succeeded' >&2; exit 1
+fi
+grep -q 'CONNECT returned 409' "$w/duplicate.log"
+
+# Keep the old link down throughout: neither side can see FIN/RST from the other.
+# Allow 30 s idle + 15 s for PING ACK + scheduling slack. node2 stays healthy but idle.
+echo 'Checking independent H2 keepalive timeouts (~50 s)...'
+ip -n node1 link set wan down
+sleep 50
+if kill -0 "$node1_pid" 2>/dev/null; then echo 'node1 did not time out' >&2; exit 1; fi
+rc=0; wait "$node1_pid" || rc=$?
+[[ $rc == 1 ]] || { echo "expected restartable client failure, got $rc" >&2; exit 1; }
+start_client 3
+ip netns exec node3 ping -n -c 2 -W 2 100.112.77.4 >/dev/null
+echo 'H2: duplicate rejected, disconnected client exited, same identity reconnected to idle peer OK'
