@@ -103,6 +103,9 @@ pub(super) async fn connect(
     );
     let (mut tx, mut conn) = http2::Builder::new(TokioExecutor::new())
         .timer(TokioTimer::new())
+        // Keep a high-RTT download from stalling on HTTP/2 flow control.
+        .initial_stream_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
         .keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(15))
         // After CONNECT upgrades and tx drops, Hyper considers this tunnel idle.
