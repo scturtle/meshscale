@@ -36,6 +36,7 @@ python3 "$root/tests/helpers/native_profiles.py" "$root" "$w"
 if [[ -n ${SING_BOX_SERVER:-} ]]; then
     "$SING_BOX_SERVER" run -D "$w" -c "$w/srv.json" >"$w/server.log" 2>&1 & pids+=($!)
 else
+    export RUNTIME_DIRECTORY="$w"
     "$bins/meshscale" "$w/srv.json" >"$w/server.log" 2>&1 & pids+=($!)
 fi
 for _ in {1..40}; do if ss -Hlnt 'sport = :4443' |grep -q .; then break; fi; sleep .1; done
@@ -77,7 +78,9 @@ for pair in "node1 $last" 'node2 2'; do
 done
 protocol=${NATIVE_NETWORK:-h2}
 if [[ -z ${SING_BOX_SERVER:-} ]]; then
-    [[ $(grep -c "${protocol^^} CONNECT-IP: peer" "$w/server.log") == 2 ]]
+    [[ $(grep -c "${protocol^^} CONNECT-IP: peer .* connected$" "$w/server.log") == 2 ]]
+    "$bins/meshscale" peers >"$w/status"
+    [[ $(grep -c "online[[:space:]]${protocol^^}" "$w/status") == 2 ]]
 fi
 # A full MTU packet must fit in one H3 datagram, not just a short ping.
 ip netns exec node1 ping -6 -M do -s 1232 -c 1 -W 2 "fd7a:115c:a1e0:77::$last" >/dev/null
@@ -117,6 +120,11 @@ sleep 50
 if kill -0 "$node1_pid" 2>/dev/null; then echo 'node1 did not time out' >&2; exit 1; fi
 rc=0; wait "$node1_pid" || rc=$?
 [[ $rc == 1 ]] || { echo "expected restartable client failure, got $rc" >&2; exit 1; }
+"$bins/meshscale" peers >"$w/status"
+grep -Eq '^0[[:space:]]offline[[:space:]].*100\.112\.77\.2,' "$w/status"
+grep -Eq '^1[[:space:]]online[[:space:]].*100\.112\.77\.4,' "$w/status"
+grep -Eq '^[0-9T:Z-]+ H2 CONNECT-IP: peer 0 .* disconnected:' "$w/server.log"
+grep -q 'peer 0 .*rejected: duplicate (409)' "$w/server.log"
 start_client 3
 ip netns exec node3 ping -n -c 2 -W 2 100.112.77.4 >/dev/null
 echo 'H2: duplicate rejected, disconnected client exited, same identity reconnected to idle peer OK'

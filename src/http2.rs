@@ -1,5 +1,9 @@
 //! TLS/TCP HTTP/2 entry point. Hyper's upgraded CONNECT I/O is flow-controlled DATA.
-use crate::{capsule, router::Hub, tls, tunnel};
+use crate::{
+    capsule,
+    router::{Hub, now},
+    tls, tunnel,
+};
 use anyhow::{Result, ensure};
 use boring::ssl::{AlpnError, Ssl, select_next_proto};
 use bytes::{Bytes, BytesMut};
@@ -28,7 +32,7 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
     let ctx = builder.build();
     let listener = TcpListener::bind(hub.cfg.listen).await?;
     let connections = Arc::new(Semaphore::new(256));
-    eprintln!("MASQUE HTTP/2 listening on {}", hub.cfg.listen);
+    eprintln!("{} MASQUE HTTP/2 listening on {}", now(), hub.cfg.listen);
     loop {
         let (socket, _) = listener.accept().await?;
         let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -50,7 +54,7 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
             let service = service_fn(move |req| {
                 std::future::ready(Ok::<_, Infallible>(request(req, hub.clone(), cert)))
             });
-            let _ = http2::Builder::new(TokioExecutor::new())
+            if let Err(e) = http2::Builder::new(TokioExecutor::new())
                 // Detect lost TCP paths even when no peer is sending IP packets.
                 .timer(TokioTimer::new())
                 .keep_alive_interval(Duration::from_secs(30))
@@ -61,7 +65,11 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
                 .max_concurrent_streams(8)
                 .max_header_list_size(16384)
                 .serve_connection(TokioIo::new(stream), service)
-                .await;
+                .await
+            {
+                // Hyper may also end a keepalive timeout with a clean GOAWAY.
+                eprintln!("{} H2 connection closed: cert_peer={cert:?} {e}", now());
+            }
         });
     }
 }
@@ -124,13 +132,11 @@ fn request(
     };
     let upgrade = hyper::upgrade::on(&mut req);
     tokio::spawn(async move {
-        let _lease = lease;
-        if let Ok(io) = upgrade.await {
-            eprintln!("H2 CONNECT-IP: peer {id}");
-            if let Err(e) = session(TokioIo::new(io), hub, id, mode, rx).await {
-                eprintln!("H2 tunnel closed: {e}");
-            }
-        }
+        let result = match upgrade.await {
+            Ok(io) => session(TokioIo::new(io), hub, id, mode, rx).await,
+            Err(e) => Err(e.into()),
+        };
+        lease.finish(result);
     });
     Response::builder()
         .header("capsule-protocol", "?1")

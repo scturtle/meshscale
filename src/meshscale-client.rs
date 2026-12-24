@@ -2,6 +2,7 @@
 mod client_h2;
 mod client_h3;
 mod client_tls;
+mod discovery;
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::BytesMut;
@@ -115,7 +116,7 @@ fn parse(contents: &[u8]) -> Result<(Peer, Tun)> {
     Ok((peer, tun))
 }
 
-async fn run(p: &Peer, t: Tun) -> Result<()> {
+async fn run(p: &Peer, t: &Tun) -> Result<()> {
     ensure!(
         !t.device.is_empty()
             && t.device.len() < 16
@@ -256,8 +257,8 @@ async fn main() -> Result<()> {
         [file] => Path::new(file),
         _ => bail!("usage: meshscale-client [PROFILE.json]"),
     };
-    let (peer, tun) = load_profile(path)?;
-    run(&peer, tun).await
+    let (mut peer, tun) = load_profile(path)?;
+    discovery::run(&mut peer, &tun).await
 }
 
 #[cfg(test)]

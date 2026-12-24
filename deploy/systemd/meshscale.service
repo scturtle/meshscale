@@ -5,6 +5,8 @@ After=network.target
 [Service]
 DynamicUser=yes
 User=meshscale
+RuntimeDirectory=meshscale
+RuntimeDirectoryMode=0700
 LoadCredential=server.json:/srv/meshscale/server.json
 LoadCredential=cert.pem:/etc/cert/cert.pem
 LoadCredential=key.pem:/etc/cert/key.pem

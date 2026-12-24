@@ -1,5 +1,9 @@
 //! HTTP/3 listener for CONNECT-IP and allowlisted TCP CONNECT.
-use crate::{capsule, router::Hub, tls, tunnel};
+use crate::{
+    capsule,
+    router::{Hub, now},
+    tls, tunnel,
+};
 use anyhow::{Context, Result, ensure};
 use boring::ssl::SslContextBuilder;
 use bytes::{Bytes, BytesMut};
@@ -58,12 +62,12 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
         ConnectionParams::new_server(q, paths, hooks),
         DefaultMetrics,
     )?;
-    eprintln!("MASQUE HTTP/3 listening on {}", hub.cfg.listen);
+    eprintln!("{} MASQUE HTTP/3 listening on {}", now(), hub.cfg.listen);
     while let Some(incoming) = listeners[0].next().await {
         let conn = match incoming {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("accept: {e}");
+                eprintln!("{} H3 accept: {e}", now());
                 continue;
             }
         };
@@ -88,7 +92,7 @@ pub async fn serve(hub: Arc<Hub>) -> Result<()> {
                     let hub = hub.clone();
                     sessions.spawn(async move {
                         if let Err(e) = session(incoming_headers, hub, cert_id).await {
-                            eprintln!("tunnel closed: {e}");
+                            eprintln!("{} H3 request closed: cert_peer={cert_id:?} {e}", now());
                         }
                     });
                 }
@@ -135,11 +139,13 @@ async fn session(req: IncomingH3Headers, hub: Arc<Hub>, cert: Option<usize>) -> 
         Ok(s) => s,
         Err(status) => return reject(req, status).await,
     };
-    tokio::select! {
+    let result = tokio::select! {
         biased;
-        _ = lease.revoked() => Ok(()),
+        _ = lease.revoked() => return Ok(()),
         r = run_ip(req,hub,id,packets) => r,
-    }
+    };
+    lease.finish(result);
+    Ok(())
 }
 async fn run_ip(
     mut req: IncomingH3Headers,
@@ -160,7 +166,6 @@ async fn run_ip(
     for body in tunnel::settings(&hub, id)? {
         req.send.send(OutboundFrame::Body(body, false)).await?;
     }
-    eprintln!("H3 CONNECT-IP: peer {id}");
     let mut buf = BytesMut::new();
     loop {
         tokio::select! {

@@ -1,5 +1,7 @@
 use crate::config::{Access, Config};
 use anyhow::Result;
+use chrono::{DateTime, SecondsFormat, Utc};
+use std::fmt::Write;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, mpsc};
@@ -7,13 +9,22 @@ use tun_rs::{AsyncDevice, DeviceBuilder};
 
 pub use meshscale::packet::MTU;
 use meshscale::packet::endpoints;
+pub fn now() -> String {
+    DateTime::<Utc>::from(std::time::SystemTime::now()).to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
 pub struct Hub {
     pub cfg: Config,
     pub access: Access,
     tun: Option<AsyncDevice>,
-    slots: Mutex<Vec<Option<Arc<Slot>>>>,
+    slots: Mutex<Vec<State>>,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Default)]
+struct State {
+    slot: Option<Arc<Slot>>,
+    changed: String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transport {
     H2,
     H3,
@@ -27,8 +38,15 @@ pub struct Lease {
     slot: Arc<Slot>,
     hub: Arc<Hub>,
     id: usize,
+    reason: String,
 }
 impl Lease {
+    pub fn finish(mut self, result: Result<()>) {
+        self.reason = match result {
+            Ok(()) => "eof".into(),
+            Err(e) => format!("{e:#}"),
+        };
+    }
     pub async fn revoked(&self) {
         self.slot.revoked.notified().await;
     }
@@ -36,11 +54,20 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         let mut slots = self.hub.slots.lock().unwrap();
-        if slots[self.id]
+        let state = &mut slots[self.id];
+        // A revoked H3 lease must not mark its H2 replacement offline.
+        if state
+            .slot
             .as_ref()
             .is_some_and(|s| Arc::ptr_eq(s, &self.slot))
         {
-            slots[self.id] = None;
+            state.slot = None;
+            state.changed = now();
+            self.hub.event(
+                self.id,
+                self.slot.transport,
+                &format!("disconnected: {}", self.reason),
+            );
         }
     }
 }
@@ -59,11 +86,39 @@ impl Hub {
             None
         };
         Ok(Arc::new(Self {
-            slots: Mutex::new(vec![None; cfg.peers.len()]),
+            slots: Mutex::new(vec![State::default(); cfg.peers.len()]),
             cfg,
             access,
             tun,
         }))
+    }
+    fn event(&self, id: usize, transport: Transport, event: &str) {
+        eprintln!(
+            "{} {transport:?} CONNECT-IP: peer {id} {:?} {event}",
+            now(),
+            self.cfg.peers[id].addresses
+        );
+    }
+    pub fn peers(&self) -> String {
+        let mut out = String::from("ID\tSTATE\tPROTO\tCHANGED (UTC)\t\tADDRESSES\n");
+        for (id, state) in self.slots.lock().unwrap().iter().enumerate() {
+            let (status, proto) = match &state.slot {
+                Some(slot) => ("online", format!("{:?}", slot.transport)),
+                None => ("offline", "-".into()),
+            };
+            let changed = if state.changed.is_empty() {
+                "-"
+            } else {
+                &state.changed
+            };
+            writeln!(
+                out,
+                "{id}\t{status}\t{proto}\t{changed:20}\t{:?}",
+                self.cfg.peers[id].addresses
+            )
+            .unwrap();
+        }
+        out
     }
     pub fn register(
         self: &Arc<Self>,
@@ -71,12 +126,14 @@ impl Hub {
         transport: Transport,
     ) -> Option<(Lease, mpsc::Receiver<Vec<u8>>)> {
         let mut slots = self.slots.lock().unwrap();
-        if let Some(old) = &slots[id] {
+        if let Some(old) = &slots[id].slot {
             // A lost UDP path can't deliver CONNECTION_CLOSE. Allow an authenticated
             // fallback to replace that lease without waiting for QUIC's idle timeout.
             if (old.transport, transport) != (Transport::H3, Transport::H2) {
+                self.event(id, transport, "rejected: duplicate (409)");
                 return None;
             }
+            self.event(id, old.transport, "disconnected: replaced by H2");
             old.revoked.notify_one();
         }
         let capacity = match transport {
@@ -91,18 +148,23 @@ impl Hub {
             tx,
             revoked: Notify::new(),
         });
-        slots[id] = Some(slot.clone());
+        slots[id] = State {
+            slot: Some(slot.clone()),
+            changed: now(),
+        };
+        self.event(id, transport, "connected");
         Some((
             Lease {
                 hub: self.clone(),
                 slot,
                 id,
+                reason: "cancelled".into(),
             },
             rx,
         ))
     }
     fn deliver(&self, id: usize, packet: Vec<u8>) {
-        if let Some(slot) = &self.slots.lock().unwrap()[id] {
+        if let Some(slot) = &self.slots.lock().unwrap()[id].slot {
             // A full peer queue must not block delivery to other peers.
             let _ = slot.tx.try_send(packet);
         }
@@ -171,6 +233,7 @@ mod tests {
         assert!(access.basic_peer(b"Basic YTp0d28=").is_none());
         let hub = Hub::new(cfg, access).unwrap();
         let (lease, mut rx) = hub.register(1, Transport::H3).unwrap();
+        assert!(hub.peers().contains("1\tonline\tH3\t"));
         assert_eq!(rx.max_capacity(), 128);
         assert!(hub.register(1, Transport::H3).is_none());
         let mut packet = [0u8; 20];
@@ -186,10 +249,12 @@ mod tests {
         assert_eq!(new_rx.max_capacity(), 1024);
         lease.revoked().await;
         drop(lease);
+        assert!(hub.peers().contains("1\tonline\tH2\t"));
         assert!(hub.register(1, Transport::H3).is_none());
         hub.route_peer_packet(0, &packet).await.unwrap();
         assert!(new_rx.try_recv().is_ok());
-        drop(new_lease);
+        new_lease.finish(Ok(()));
+        assert!(hub.peers().contains("1\toffline\t-\t20"));
         assert!(hub.register(1, Transport::H3).is_some());
     }
     #[test]
