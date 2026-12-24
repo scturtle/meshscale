@@ -35,6 +35,15 @@ struct Peer {
     port: u16,
     sni: String,
     public_key: String,
+    // Consume Mihomo metadata here, not in the strict flattened Auth variants.
+    #[serde(rename = "name")]
+    _name: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    #[serde(rename = "mtu")]
+    _mtu: Option<u16>,
+    #[serde(rename = "udp")]
+    _udp: Option<bool>,
     #[serde(flatten)]
     auth: Auth,
 }
@@ -98,6 +107,10 @@ fn load_profile(path: &Path) -> Result<(Peer, Tun)> {
 fn parse(contents: &[u8]) -> Result<(Peer, Tun)> {
     let Profile { peer, tun } = serde_json::from_slice(contents)
         .context("expected a native meshscale-client JSON profile")?;
+    ensure!(
+        matches!(peer.kind.as_deref(), None | Some("masque")),
+        "expected peer type masque"
+    );
     // Infer networks only from static local configuration, never from the server.
     let tun = match (&peer.auth, tun) {
         (_, Some(tun)) => tun,
@@ -287,6 +300,21 @@ mod tests {
             Network::H3
         );
         profile["peer"]["network"] = json!("h3-l4proxy");
+        assert!(parse(&serde_json::to_vec(&profile)?).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_mihomo_metadata_without_relaxing_auth() -> Result<()> {
+        let mut p = peer();
+        p["name"] = json!("home");
+        p["type"] = json!("masque");
+        p["mtu"] = json!(1280);
+        p["udp"] = json!(true);
+        let mut profile = json!({"peer": p});
+        let (p, _) = parse(&serde_json::to_vec(&profile)?)?;
+        assert!(matches!(p.auth, Auth::Spki { .. }));
+        profile["peer"]["password"] = json!("unexpected");
         assert!(parse(&serde_json::to_vec(&profile)?).is_err());
         Ok(())
     }
