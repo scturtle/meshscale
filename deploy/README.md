@@ -35,14 +35,14 @@ sudo systemctl daemon-reload && sudo systemctl enable --now "meshscale-client@$N
 
 ### 原生客户端自动发现 IPv4 入口
 
-无需改 JSON。安装支持 DoH 的 BIND `dig`（例如 Ubuntu 的 `dnsutils`）及系统 CA 证书。启动时及连接期间每 60 秒，客户端将域名形式的 `peer.sni` 发给 Cloudflare 1.1.1.1，通过校验证书的 DNS over HTTPS 查询 A 和 HTTPS 记录，绕过局域网 Fake-IP。即使 `peer.server` 是固定 IP 也会查询；IP 形式的 SNI 不查询。
+无需改 JSON。启动时及连接期间每 60 秒，客户端通过系统 DNS 解析器（Linux 上的 `res_query`，使用 `/etc/resolv.conf`）并行查询 `peer.sni` 的 A 和 HTTPS（类型 65）记录。即使 `peer.server` 是固定 IP 也会查询；IP 形式的 SNI 不查询。不再指定公共 DNS 或强制使用 DoH。若本地 DNS 使用 Fake-IP，请将该域名加入真实解析名单。
 
 ```dns
 mesh.example.org. 60 IN A     203.0.113.10
 mesh.example.org. 60 IN HTTPS 1 . alpn="h2" port=12645
 ```
 
-只采用单一有效 IPv4 和匹配当前协议（h2/h3）、目标为 `.`、显式声明端口的服务记录。地址或端口变化后重建连接和 TUN，可能短暂中断；不写配置，不改变 SNI、公钥或身份。没有合适记录、查询失败或缺少 dig 时，启动使用配置值，在线保持当前连接。若隧道已中断，随附的 systemd 服务会在失败退出后重启并重新查询。轮询周期之外还要考虑 DNS 缓存时间。
+只采用单一有效 IPv4 和匹配当前协议（h2/h3）、目标为 `.`、显式声明端口的服务记录。地址或端口变化后重建连接和 TUN，可能短暂中断；不写配置，不改变 SNI、公钥或身份。没有合适记录或查询失败时，启动使用配置值，在线保持当前连接。若隧道已中断，随附的 systemd 服务会在失败退出后重启并重新查询。轮询周期之外还要考虑 DNS 缓存时间。
 
 ### 可选：原生客户端连接 sing-box 的 H2 CONNECT-IP 服务端
 

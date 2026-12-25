@@ -14,7 +14,7 @@ cargo build --release --locked --bins
 
 ## 使用
 
-在服务端用 `clients.py add` 为每台设备生成独立的 `client.json`，通过安全通道交给对应设备。在节点的配置目录运行 `sudo meshscale-client` 即可连接。用服务端的 `clients.py list` 查看已配置的节点，`sudo meshscale peers` 查看当前会话，再用 `ping` 或 `ssh` 访问对端。原生客户端默认通过 `dig` 检测动态入口，见[部署指南](deploy/README.md)。
+在服务端用 `clients.py add` 为每台设备生成独立的 `client.json`，通过安全通道交给对应设备。在节点的配置目录运行 `sudo meshscale-client` 即可连接。用服务端的 `clients.py list` 查看已配置的节点，`sudo meshscale peers` 查看当前会话，再用 `ping` 或 `ssh` 访问对端。原生客户端通过系统 DNS 发现动态入口，见[部署指南](deploy/README.md)。
 
 ## 部署
 
